@@ -6,6 +6,7 @@ human-readable file metrics, and GdkPixbuf / GStreamer format inspection.
 """
 
 import os
+import stat
 import time
 from dataclasses import dataclass
 from typing import List, Optional
@@ -140,9 +141,37 @@ class MediaTools:
         return ext in cls.VECTOR_EXTENSIONS
 
     @classmethod
+    def verify_regular_media_file(
+        cls,
+        file_path: str,
+        max_bytes: Optional[int] = None,
+    ) -> str:
+        """
+        Validate that file_path is a non-empty regular file (not a directory,
+        FIFO/named pipe, socket, or device node) and optionally within max_bytes.
+        Returns normalized absolute path.
+        """
+        if not file_path or not isinstance(file_path, str):
+            raise ValueError("Invalid or empty media file path.")
+        if "\x00" in file_path:
+            raise ValueError("Null byte in media file path.")
+
+        abs_path = os.path.abspath(file_path)
+        st = os.stat(abs_path)
+        if stat.S_ISDIR(st.st_mode):
+            raise IsADirectoryError(f"Expected a media file, got a directory: {abs_path}")
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing to open non-regular file (FIFO/device/socket): {abs_path}")
+        if max_bytes is not None and st.st_size > max_bytes:
+            raise ValueError(
+                f"File size ({st.st_size:,} bytes) exceeds safety limit ({max_bytes:,} bytes)."
+            )
+        return abs_path
+
+    @classmethod
     def list_directory_media(cls, file_path: str) -> List[str]:
         """Return sorted list of supported image & video file paths in the same directory."""
-        if not file_path:
+        if not file_path or "\x00" in str(file_path):
             return []
         abs_path = os.path.abspath(file_path)
         folder = os.path.dirname(abs_path) if os.path.isfile(abs_path) else abs_path
@@ -152,8 +181,13 @@ class MediaTools:
         results = []
         try:
             for entry in os.scandir(folder):
-                if entry.is_file() and cls.is_supported_media(entry.name):
-                    results.append(os.path.abspath(entry.path))
+                try:
+                    if entry.is_file() and cls.is_supported_media(entry.name):
+                        st = entry.stat()
+                        if stat.S_ISREG(st.st_mode):
+                            results.append(os.path.abspath(entry.path))
+                except OSError:
+                    continue
         except OSError:
             pass
         results.sort(key=lambda p: os.path.basename(p).lower())
@@ -169,17 +203,26 @@ class MediaTools:
         video_height: int = 0,
         duration_sec: float = 0.0,
     ) -> MediaMetadata:
+        if not file_path or not isinstance(file_path, str) or "\x00" in str(file_path):
+            raise ValueError("Invalid media file path.")
         abs_path = os.path.abspath(file_path)
         fname = os.path.basename(abs_path)
         ext = os.path.splitext(fname)[1].lower()
         is_vec = ext in cls.VECTOR_EXTENSIONS
         is_vid = ext in cls.VIDEO_EXTENSIONS
 
+        st = None
         try:
             st = os.stat(abs_path)
+            if stat.S_ISDIR(st.st_mode):
+                raise IsADirectoryError(f"Cannot inspect directory as media file: {abs_path}")
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Refusing to inspect non-regular file: {abs_path}")
             fsize = st.st_size
             mtime_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime))
-        except OSError:
+        except OSError as exc:
+            if isinstance(exc, IsADirectoryError):
+                raise
             fsize = 0
             mtime_str = "Unknown"
 
@@ -203,7 +246,10 @@ class MediaTools:
                 modified_str=mtime_str,
             )
 
-        fmt_info, w, h = GdkPixbuf.Pixbuf.get_file_info(abs_path)
+        if st is not None:
+            fmt_info, w, h = GdkPixbuf.Pixbuf.get_file_info(abs_path)
+        else:
+            fmt_info, w, h = None, 0, 0
         fmt_name = fmt_info.get_name().upper() if fmt_info else ext.lstrip(".").upper() or "IMAGE"
         mimes = fmt_info.get_mime_types() if fmt_info else []
         mime_str = mimes[0] if mimes else f"image/{fmt_name.lower()}"

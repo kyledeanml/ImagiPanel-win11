@@ -8,7 +8,10 @@ with timeline scrubbing, volume/mute, loop & playback speed controls,
 and the translucent ImagiPanel yoga-pad watermark.
 """
 
+import math
 import os
+import stat
+import tempfile
 import cairo
 import gi
 
@@ -52,6 +55,11 @@ class MediaCanvas(Gtk.Box):
         1.10, 1.25, 1.50, 1.75, 2.00, 2.50, 3.00, 4.00, 5.00, 6.00, 8.00
     ]
     DEFAULT_ZOOM_INDEX = 9  # 1.00 (100%)
+    MAX_IMAGE_FILE_BYTES = 250 * 1024 * 1024  # 250 MB safety limit for still/animated images
+    MAX_SOURCE_DIMENSION = 16384              # Max single raster dimension (px)
+    MAX_SOURCE_PIXELS = 100_000_000           # 100 MP decompression-bomb cap
+    MAX_SCALED_DIMENSION = 8192               # Max zoomed pixbuf dimension (px)
+    MAX_SCALED_PIXELS = 36_000_000            # Max zoomed pixbuf area (~144 MB RGBA cap)
     _watermark_pixbuf = None
     _watermark_loaded = False
 
@@ -80,6 +88,7 @@ class MediaCanvas(Gtk.Box):
         self.video_duration_ns = 0
         self._video_tick_id = None
         self._updating_slider = False
+        self._bus_watch_added = False
 
         # View state
         self.zoom_index = self.DEFAULT_ZOOM_INDEX
@@ -145,6 +154,7 @@ class MediaCanvas(Gtk.Box):
 
                     bus = self.playbin.get_bus()
                     bus.add_signal_watch()
+                    self._bus_watch_added = True
                     bus.connect("message::eos", self._on_gst_eos)
                     bus.connect("message::error", self._on_gst_error)
                     bus.connect("message::async-done", self._on_gst_async_done)
@@ -260,6 +270,20 @@ class MediaCanvas(Gtk.Box):
         self.stop_animation()
         self.stop_video(rewind=False)
 
+    def cleanup(self):
+        """Release animation timers, GStreamer pipeline state, and bus signal watch."""
+        self.stop_all_media()
+        if HAS_GSTREAMER and self.playbin is not None:
+            try:
+                if self._bus_watch_added:
+                    bus = self.playbin.get_bus()
+                    if bus is not None:
+                        bus.remove_signal_watch()
+                    self._bus_watch_added = False
+                self.playbin.set_state(Gst.State.NULL)
+            except Exception:
+                pass
+
     def stop_animation(self):
         if self._anim_timeout_id is not None:
             GLib.source_remove(self._anim_timeout_id)
@@ -270,9 +294,15 @@ class MediaCanvas(Gtk.Box):
 
     def load_media(self, path: str) -> bool:
         self.stop_all_media()
+        if not path or not isinstance(path, str):
+            raise ValueError("Invalid media path.")
+        if "\x00" in path:
+            raise ValueError("Null byte in media path.")
         abs_path = os.path.abspath(path)
-        if not os.path.isfile(abs_path):
+        if not os.path.exists(abs_path):
             raise FileNotFoundError(f"Media file not found: {abs_path}")
+        max_bytes = None if MediaTools.is_video_file(abs_path) else self.MAX_IMAGE_FILE_BYTES
+        abs_path = MediaTools.verify_regular_media_file(abs_path, max_bytes=max_bytes)
 
         self.file_path = abs_path
         self.rotation_angle = 0
@@ -315,13 +345,33 @@ class MediaCanvas(Gtk.Box):
         return True
 
     def _load_image_file(self, abs_path: str) -> bool:
+        abs_path = MediaTools.verify_regular_media_file(abs_path, max_bytes=self.MAX_IMAGE_FILE_BYTES)
         self.is_video = False
         self.mode_stack.set_visible_child_name("image")
 
         ext = os.path.splitext(abs_path)[1].lower()
+        is_vec = MediaTools.is_vector_file(abs_path)
+        fmt_info, info_w, info_h = GdkPixbuf.Pixbuf.get_file_info(abs_path)
+        if not is_vec and info_w > 0 and info_h > 0:
+            if (
+                info_w > self.MAX_SOURCE_DIMENSION
+                or info_h > self.MAX_SOURCE_DIMENSION
+                or (info_w * info_h) > self.MAX_SOURCE_PIXELS
+            ):
+                raise ValueError(
+                    f"Image dimensions ({info_w}x{info_h}) exceed safety limits "
+                    f"({self.MAX_SOURCE_DIMENSION}px / {self.MAX_SOURCE_PIXELS:,} pixels)."
+                )
+
         if ext == ".gif":
             anim = GdkPixbuf.PixbufAnimation.new_from_file(abs_path)
             if anim and not anim.is_static_image():
+                if (
+                    anim.get_width() > self.MAX_SOURCE_DIMENSION
+                    or anim.get_height() > self.MAX_SOURCE_DIMENSION
+                    or (anim.get_width() * anim.get_height()) > self.MAX_SOURCE_PIXELS
+                ):
+                    raise ValueError("Animated GIF dimensions exceed safety limits.")
                 self.animation = anim
                 self.anim_iter = anim.get_iter(None)
                 self.is_animated = True
@@ -329,6 +379,10 @@ class MediaCanvas(Gtk.Box):
                 self._schedule_next_frame()
             else:
                 self.orig_pixbuf = GdkPixbuf.Pixbuf.new_from_file(abs_path)
+        elif is_vec and (info_w > 4096 or info_h > 4096 or (info_w * info_h) > 16_777_216):
+            self.orig_pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(
+                abs_path, 2048, 2048, True
+            )
         else:
             self.orig_pixbuf = GdkPixbuf.Pixbuf.new_from_file(abs_path)
             try:
@@ -337,6 +391,17 @@ class MediaCanvas(Gtk.Box):
                     self.orig_pixbuf = oriented
             except Exception:
                 pass
+
+        if self.orig_pixbuf is not None:
+            pw = self.orig_pixbuf.get_width()
+            ph = self.orig_pixbuf.get_height()
+            if (
+                pw > self.MAX_SOURCE_DIMENSION
+                or ph > self.MAX_SOURCE_DIMENSION
+                or (pw * ph) > self.MAX_SOURCE_PIXELS
+            ):
+                self.orig_pixbuf = None
+                raise ValueError(f"Decoded image dimensions ({pw}x{ph}) exceed safety limits.")
 
         self.working_pixbuf = self.orig_pixbuf
         self.metadata = MediaTools.inspect_media(abs_path, self.orig_pixbuf, is_animated=self.is_animated)
@@ -566,7 +631,13 @@ class MediaCanvas(Gtk.Box):
     def save_image(self, target_path: str = None) -> bool:
         if not self.working_pixbuf:
             return False
-        out_path = os.path.abspath(target_path or self.file_path)
+        raw_target = target_path if target_path is not None else self.file_path
+        if not raw_target or not isinstance(raw_target, str) or "\x00" in raw_target:
+            raise ValueError("Invalid target file path for saving image.")
+        out_path = os.path.abspath(raw_target)
+        if os.path.isdir(out_path):
+            raise IsADirectoryError(f"Cannot save image over directory: {out_path}")
+
         ext = os.path.splitext(out_path)[1].lower().lstrip(".")
         fmt_map = {
             "jpg": "jpeg",
@@ -580,7 +651,38 @@ class MediaCanvas(Gtk.Box):
         save_fmt = fmt_map.get(ext, "png")
         if save_fmt == "png" and not out_path.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".ico", ".tif", ".tiff")):
             out_path += ".png"
-        self.working_pixbuf.savev(out_path, save_fmt, [], [])
+
+        if os.path.exists(out_path):
+            st = os.stat(out_path)
+            if stat.S_ISDIR(st.st_mode):
+                raise IsADirectoryError(f"Cannot save image over directory: {out_path}")
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Refusing to overwrite non-regular file: {out_path}")
+            existing_mode = stat.S_IMODE(st.st_mode) & 0o777
+        else:
+            existing_mode = None
+
+        parent_dir = os.path.dirname(out_path) or "."
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=".imagipanel_save_",
+            suffix=os.path.splitext(out_path)[1] or ".png",
+            dir=parent_dir,
+        )
+        os.close(fd)
+        try:
+            self.working_pixbuf.savev(tmp_path, save_fmt, [], [])
+            if existing_mode is not None:
+                os.chmod(tmp_path, existing_mode)
+            else:
+                os.chmod(tmp_path, 0o644)
+            os.replace(tmp_path, out_path)
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
         return True
 
     # --------------------------------------------------------------------------
@@ -668,6 +770,19 @@ class MediaCanvas(Gtk.Box):
         target_w = max(1, int(round(src_w * scale)))
         target_h = max(1, int(round(src_h * scale)))
 
+        # Clamp scaled dimensions proportionally to prevent OOM / X11 window limits at high zoom
+        if target_w > self.MAX_SCALED_DIMENSION or target_h > self.MAX_SCALED_DIMENSION:
+            dim_ratio = min(
+                self.MAX_SCALED_DIMENSION / float(target_w),
+                self.MAX_SCALED_DIMENSION / float(target_h),
+            )
+            target_w = max(1, int(round(target_w * dim_ratio)))
+            target_h = max(1, int(round(target_h * dim_ratio)))
+        if (target_w * target_h) > self.MAX_SCALED_PIXELS:
+            px_ratio = math.sqrt(self.MAX_SCALED_PIXELS / float(target_w * target_h))
+            target_w = max(1, int(target_w * px_ratio))
+            target_h = max(1, int(target_h * px_ratio))
+
         if (
             self.file_path
             and MediaTools.is_vector_file(self.file_path)
@@ -752,10 +867,14 @@ class MediaCanvas(Gtk.Box):
         cr.set_source_rgb(0.08, 0.11, 0.18)
         cr.paint()
         cr.set_source_rgb(0.13, 0.18, 0.28)
-        cols = int(width // tile) + 2
-        rows = int(height // tile) + 2
-        for r in range(rows):
-            for c in range((r % 2), cols, 2):
+        cx1, cy1, cx2, cy2 = cr.clip_extents()
+        start_c = max(0, int((cx1 - x) // tile))
+        end_c = min(int(width // tile) + 2, int((cx2 - x) // tile) + 2)
+        start_r = max(0, int((cy1 - y) // tile))
+        end_r = min(int(height // tile) + 2, int((cy2 - y) // tile) + 2)
+        for r in range(start_r, end_r):
+            first_c = start_c + ((r % 2) - (start_c % 2)) % 2
+            for c in range(first_c, end_c, 2):
                 cr.rectangle(x + c * tile, y + r * tile, tile, tile)
         cr.fill()
         cr.restore()

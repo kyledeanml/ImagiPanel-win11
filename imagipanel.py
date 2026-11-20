@@ -462,7 +462,7 @@ class ImagiPanelWindow(Gtk.ApplicationWindow):
         target = canvas or self.get_current_canvas()
         if not target:
             return
-        target.stop_all_media()
+        target.cleanup()
         page_num = self.notebook_tabs.page_num(target)
         if page_num >= 0:
             self.notebook_tabs.remove_page(page_num)
@@ -700,7 +700,11 @@ class ImagiPanelWindow(Gtk.ApplicationWindow):
         canvas = self.get_current_canvas()
         cmd = ["pythonpanel"]
         if canvas and canvas.file_path:
-            cmd.append(canvas.file_path)
+            if "\x00" in str(canvas.file_path):
+                self._show_error("Refusing to pass file path containing null bytes.")
+                return
+            cmd.append("--")
+            cmd.append(os.path.abspath(canvas.file_path))
         try:
             import subprocess
             env = os.environ.copy()
@@ -828,7 +832,7 @@ class ImagiPanelWindow(Gtk.ApplicationWindow):
             self.slideshow_timer_id = None
         for i in range(self.notebook_tabs.get_n_pages()):
             c = self.notebook_tabs.get_nth_page(i)
-            c.stop_all_media()
+            c.cleanup()
         return False
 
 
