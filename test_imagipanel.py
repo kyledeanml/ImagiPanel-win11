@@ -217,6 +217,58 @@ class TestSecurityAndIntegrityHardening(unittest.TestCase):
             items = MediaTools.list_directory_media(valid_png)
             self.assertEqual(items, [os.path.abspath(valid_png)])
 
+    def test_image_cropping_selection_apply_undo_and_bounds(self):
+        canvas = MediaCanvas(self.svg_path)
+        try:
+            self.assertEqual(canvas.working_pixbuf.get_width(), 512)
+            self.assertEqual(canvas.working_pixbuf.get_height(), 512)
+            self.assertFalse(canvas.crop_mode)
+            self.assertFalse(canvas.can_undo_crop())
+
+            # Enable crop mode & set selection
+            canvas.set_crop_mode(True)
+            self.assertTrue(canvas.crop_mode)
+            rect = canvas.set_crop_selection(60, 80, 200, 150)
+            self.assertEqual(rect, (60, 80, 200, 150))
+
+            # Apply crop
+            self.assertTrue(canvas.apply_crop())
+            self.assertFalse(canvas.crop_mode)
+            self.assertIsNone(canvas.crop_rect)
+            self.assertEqual(canvas.working_pixbuf.get_width(), 200)
+            self.assertEqual(canvas.working_pixbuf.get_height(), 150)
+            self.assertEqual(canvas.metadata.width, 200)
+            self.assertEqual(canvas.metadata.height, 150)
+            self.assertTrue(canvas.can_undo_crop())
+
+            # Second crop (clamped to current 200x150 bounds)
+            canvas.set_crop_selection(100, 100, 500, 500)
+            self.assertEqual(canvas.crop_rect, (100, 100, 100, 50))
+            self.assertTrue(canvas.apply_crop())
+            self.assertEqual(canvas.working_pixbuf.get_width(), 100)
+            self.assertEqual(canvas.working_pixbuf.get_height(), 50)
+
+            # Undo second crop -> back to 200x150
+            self.assertTrue(canvas.undo_crop())
+            self.assertEqual(canvas.working_pixbuf.get_width(), 200)
+            self.assertEqual(canvas.working_pixbuf.get_height(), 150)
+
+            # Undo first crop -> back to 512x512
+            self.assertTrue(canvas.undo_crop())
+            self.assertEqual(canvas.working_pixbuf.get_width(), 512)
+            self.assertEqual(canvas.working_pixbuf.get_height(), 512)
+            self.assertFalse(canvas.can_undo_crop())
+
+            # Out-of-bounds or zero/negative crop dimensions must raise ValueError
+            with self.assertRaises(ValueError):
+                canvas.crop_to_rect(0, 0, 0, 100)
+            with self.assertRaises(ValueError):
+                canvas.crop_to_rect(-10, 0, 50, 50)
+            with self.assertRaises(ValueError):
+                canvas.crop_to_rect(600, 600, 50, 50)
+        finally:
+            canvas.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

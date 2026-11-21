@@ -47,6 +47,7 @@ class MediaCanvas(Gtk.Box):
         'zoom-changed': (GObject.SignalFlags.RUN_FIRST, None, (int,)),
         'media-loaded': (GObject.SignalFlags.RUN_FIRST, None, ()),
         'cursor-pixel': (GObject.SignalFlags.RUN_FIRST, None, (int, int)),
+        'crop-changed': (GObject.SignalFlags.RUN_FIRST, None, ()),
     }
 
     ZOOM_STEPS = [
@@ -105,6 +106,13 @@ class MediaCanvas(Gtk.Box):
         self._drag_start_y = 0.0
         self._hadj_start = 0.0
         self._vadj_start = 0.0
+
+        # Cropping state
+        self.crop_mode = False
+        self.crop_rect = None  # Optional[Tuple[int, int, int, int]] -> (x, y, w, h) in working_pixbuf coords
+        self._crop_selecting = False
+        self._crop_start_px = (0, 0)
+        self._crop_undo_stack = []
 
         # Stack switching between 'image' and 'video'
         self.mode_stack = Gtk.Stack()
@@ -308,6 +316,10 @@ class MediaCanvas(Gtk.Box):
         self.rotation_angle = 0
         self.flipped_h = False
         self.flipped_v = False
+        self.crop_mode = False
+        self.crop_rect = None
+        self._crop_selecting = False
+        self._crop_undo_stack.clear()
 
         if MediaTools.is_video_file(abs_path):
             return self._load_video_file(abs_path)
@@ -603,30 +615,179 @@ class MediaCanvas(Gtk.Box):
     def rotate_cw(self):
         if not self.orig_pixbuf:
             return
+        self.crop_rect = None
         self.rotation_angle = (self.rotation_angle + 90) % 360
         self._apply_transforms_to_working()
         self._rebuild_scaled_pixbuf()
+        self.emit("crop-changed")
 
     def rotate_ccw(self):
         if not self.orig_pixbuf:
             return
+        self.crop_rect = None
         self.rotation_angle = (self.rotation_angle - 90) % 360
         self._apply_transforms_to_working()
         self._rebuild_scaled_pixbuf()
+        self.emit("crop-changed")
 
     def flip_horizontal(self):
         if not self.orig_pixbuf:
             return
+        self.crop_rect = None
         self.flipped_h = not self.flipped_h
         self._apply_transforms_to_working()
         self._rebuild_scaled_pixbuf()
+        self.emit("crop-changed")
 
     def flip_vertical(self):
         if not self.orig_pixbuf:
             return
+        self.crop_rect = None
         self.flipped_v = not self.flipped_v
         self._apply_transforms_to_working()
         self._rebuild_scaled_pixbuf()
+        self.emit("crop-changed")
+
+    # --------------------------------------------------------------------------
+    # Image Cropping Engine
+    # --------------------------------------------------------------------------
+    def set_crop_mode(self, enabled: bool):
+        if self.is_video or self.working_pixbuf is None:
+            self.crop_mode = False
+            self.crop_rect = None
+            self._crop_selecting = False
+        else:
+            self.crop_mode = bool(enabled)
+            if not self.crop_mode:
+                self.crop_rect = None
+                self._crop_selecting = False
+        self._update_cursor()
+        self.drawing_area.queue_draw()
+        self.emit("crop-changed")
+
+    def _update_cursor(self):
+        win = self.drawing_area.get_window()
+        if not win:
+            return
+        try:
+            display = win.get_display()
+            if self.crop_mode and not self.is_video and self.working_pixbuf is not None:
+                cursor = Gdk.Cursor.new_from_name(display, "crosshair")
+            else:
+                cursor = None
+            win.set_cursor(cursor)
+        except Exception:
+            pass
+
+    def set_crop_selection(self, x: int, y: int, width: int, height: int):
+        """Set or clamp a crop selection rectangle in working_pixbuf pixel coordinates."""
+        if self.is_video or self.working_pixbuf is None:
+            raise ValueError("Cannot set crop selection without a loaded image.")
+        src_w = self.working_pixbuf.get_width()
+        src_h = self.working_pixbuf.get_height()
+        cx = max(0, min(int(x), src_w - 1))
+        cy = max(0, min(int(y), src_h - 1))
+        cw = max(1, min(int(width), src_w - cx))
+        ch = max(1, min(int(height), src_h - cy))
+        self.crop_rect = (cx, cy, cw, ch)
+        self.drawing_area.queue_draw()
+        self.emit("crop-changed")
+        return self.crop_rect
+
+    def crop_to_rect(self, x: int, y: int, width: int, height: int) -> bool:
+        """Crop the current working image to (x, y, width, height) in image pixel coordinates."""
+        if self.is_video or self.working_pixbuf is None:
+            return False
+        src_w = self.working_pixbuf.get_width()
+        src_h = self.working_pixbuf.get_height()
+        ix = int(x)
+        iy = int(y)
+        iw = int(width)
+        ih = int(height)
+        if iw <= 0 or ih <= 0:
+            raise ValueError(f"Crop dimensions must be positive ({iw}x{ih}).")
+        if ix < 0 or iy < 0 or ix >= src_w or iy >= src_h:
+            raise ValueError(f"Crop origin ({ix}, {iy}) is outside image bounds ({src_w}x{src_h}).")
+        cw = min(iw, src_w - ix)
+        ch = min(ih, src_h - iy)
+        if cw <= 0 or ch <= 0:
+            raise ValueError("Empty crop region.")
+
+        # Save state for undo
+        self._crop_undo_stack.append(
+            (self.orig_pixbuf, self.rotation_angle, self.flipped_h, self.flipped_v)
+        )
+        if len(self._crop_undo_stack) > 10:
+            self._crop_undo_stack.pop(0)
+
+        if self.is_animated:
+            self.stop_animation()
+
+        sub = self.working_pixbuf.new_subpixbuf(ix, iy, cw, ch)
+        cropped = sub.copy() if sub is not None else None
+        if cropped is None:
+            self._crop_undo_stack.pop()
+            raise RuntimeError("Failed to allocate cropped image buffer.")
+
+        self.orig_pixbuf = cropped
+        self.working_pixbuf = cropped
+        self.rotation_angle = 0
+        self.flipped_h = False
+        self.flipped_v = False
+        self.crop_rect = None
+        self.crop_mode = False
+        self._crop_selecting = False
+        if self.metadata is not None:
+            self.metadata.width = cropped.get_width()
+            self.metadata.height = cropped.get_height()
+            self.metadata.is_animated = False
+        self._update_cursor()
+        self._rebuild_scaled_pixbuf()
+        self.emit("media-loaded")
+        self.emit("crop-changed")
+        return True
+
+    def apply_crop(self) -> bool:
+        """Apply the currently active crop_rect selection."""
+        if not self.crop_rect or self.working_pixbuf is None or self.is_video:
+            return False
+        x, y, w, h = self.crop_rect
+        return self.crop_to_rect(x, y, w, h)
+
+    def cancel_crop(self):
+        """Clear any active crop selection and exit crop mode."""
+        self.crop_rect = None
+        self._crop_selecting = False
+        if self.crop_mode:
+            self.crop_mode = False
+            self._update_cursor()
+        self.drawing_area.queue_draw()
+        self.emit("crop-changed")
+
+    def can_undo_crop(self) -> bool:
+        return len(self._crop_undo_stack) > 0
+
+    def undo_crop(self) -> bool:
+        """Restore the image state prior to the most recent crop operation."""
+        if not self._crop_undo_stack:
+            return False
+        orig_pb, rot, fh, fv = self._crop_undo_stack.pop()
+        self.orig_pixbuf = orig_pb
+        self.rotation_angle = rot
+        self.flipped_h = fh
+        self.flipped_v = fv
+        self.crop_rect = None
+        self.crop_mode = False
+        self._crop_selecting = False
+        self._apply_transforms_to_working()
+        if self.metadata is not None and self.working_pixbuf is not None:
+            self.metadata.width = self.working_pixbuf.get_width()
+            self.metadata.height = self.working_pixbuf.get_height()
+        self._update_cursor()
+        self._rebuild_scaled_pixbuf()
+        self.emit("media-loaded")
+        self.emit("crop-changed")
+        return True
 
     def save_image(self, target_path: str = None) -> bool:
         if not self.working_pixbuf:
@@ -856,7 +1017,114 @@ class MediaCanvas(Gtk.Box):
         Gdk.cairo_set_source_pixbuf(cr, self.scaled_pixbuf, ix, iy)
         cr.paint()
         cr.restore()
+
+        if self.crop_mode or self.crop_rect is not None:
+            self._draw_crop_overlay(cr, ix, iy, img_w, img_h)
+
         return False
+
+    def _draw_crop_overlay(self, cr, ix: float, iy: float, img_w: float, img_h: float):
+        if self.working_pixbuf is None:
+            return
+        src_w = max(1, self.working_pixbuf.get_width())
+        src_h = max(1, self.working_pixbuf.get_height())
+        scale_x = img_w / float(src_w)
+        scale_y = img_h / float(src_h)
+
+        if self.crop_rect is None:
+            # Subtle dashed cyan frame indicating crop mode is armed
+            cr.save()
+            cr.set_source_rgba(0.0, 0.941, 1.0, 0.75)
+            cr.set_line_width(1.5)
+            cr.set_dash([6.0, 4.0])
+            cr.rectangle(ix + 0.5, iy + 0.5, img_w - 1.0, img_h - 1.0)
+            cr.stroke()
+            cr.restore()
+            return
+
+        cx, cy, cw, ch = self.crop_rect
+        sx = ix + cx * scale_x
+        sy = iy + cy * scale_y
+        sw = max(1.0, cw * scale_x)
+        sh = max(1.0, ch * scale_y)
+
+        # 1. Dimmed mask outside the selected crop box
+        cr.save()
+        cr.set_source_rgba(0.039, 0.055, 0.102, 0.65)
+        # Top band
+        if sy > iy:
+            cr.rectangle(ix, iy, img_w, sy - iy)
+        # Bottom band
+        if sy + sh < iy + img_h:
+            cr.rectangle(ix, sy + sh, img_w, (iy + img_h) - (sy + sh))
+        # Left band
+        if sx > ix:
+            cr.rectangle(ix, sy, sx - ix, sh)
+        # Right band
+        if sx + sw < ix + img_w:
+            cr.rectangle(sx + sw, sy, (ix + img_w) - (sx + sw), sh)
+        cr.fill()
+        cr.restore()
+
+        # 2. Rule-of-thirds guide lines inside crop selection
+        if sw >= 36 and sh >= 36:
+            cr.save()
+            cr.set_source_rgba(0.0, 0.941, 1.0, 0.28)
+            cr.set_line_width(1.0)
+            cr.set_dash([3.0, 3.0])
+            for step in (1.0 / 3.0, 2.0 / 3.0):
+                vx = sx + sw * step
+                vy = sy + sh * step
+                cr.move_to(vx, sy)
+                cr.line_to(vx, sy + sh)
+                cr.move_to(sx, vy)
+                cr.line_to(sx + sw, vy)
+            cr.stroke()
+            cr.restore()
+
+        # 3. Neon cyan crop rectangle border
+        cr.save()
+        cr.set_source_rgba(0.0, 0.941, 1.0, 0.95)
+        cr.set_line_width(1.8)
+        cr.rectangle(sx, sy, sw, sh)
+        cr.stroke()
+
+        # 4. Corner L-handles
+        handle_len = min(14.0, max(6.0, min(sw, sh) * 0.25))
+        cr.set_line_width(3.0)
+        corners = [
+            (sx, sy + handle_len, sx, sy, sx + handle_len, sy),
+            (sx + sw - handle_len, sy, sx + sw, sy, sx + sw, sy + handle_len),
+            (sx, sy + sh - handle_len, sx, sy + sh, sx + handle_len, sy + sh),
+            (sx + sw - handle_len, sy + sh, sx + sw, sy + sh, sx + sw, sy + sh - handle_len),
+        ]
+        for x1, y1, x2, y2, x3, y3 in corners:
+            cr.move_to(x1, y1)
+            cr.line_to(x2, y2)
+            cr.line_to(x3, y3)
+        cr.stroke()
+
+        # 5. Live pixel dimension badge
+        label = f"{cw} × {ch} px"
+        cr.select_font_face("Monospace", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(11.0)
+        ext = cr.text_extents(label)
+        bw = ext.width + 12.0
+        bh = 20.0
+        bx = max(ix, min(sx, ix + img_w - bw))
+        by = sy - bh - 4.0 if (sy - bh - 4.0) >= 4.0 else sy + 4.0
+
+        cr.set_source_rgba(0.043, 0.059, 0.098, 0.92)
+        cr.rectangle(bx, by, bw, bh)
+        cr.fill_preserve()
+        cr.set_source_rgba(0.0, 0.941, 1.0, 0.85)
+        cr.set_line_width(1.0)
+        cr.stroke()
+
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.98)
+        cr.move_to(bx + 6.0, by + bh / 2.0 - ext.height / 2.0 - ext.y_bearing)
+        cr.show_text(label)
+        cr.restore()
 
     @staticmethod
     def _draw_checkerboard(cr, x, y, width, height):
@@ -922,8 +1190,60 @@ class MediaCanvas(Gtk.Box):
                 return True
         return False
 
+    def _widget_to_image_coords(self, wx: float, wy: float, clamp: bool = True):
+        """Convert DrawingArea widget coordinates (wx, wy) to working_pixbuf pixel coordinates."""
+        if self.scaled_pixbuf is None or self.working_pixbuf is None:
+            return 0, 0
+        alloc = self.drawing_area.get_allocation()
+        img_w = max(1, self.scaled_pixbuf.get_width())
+        img_h = max(1, self.scaled_pixbuf.get_height())
+        src_w = max(1, self.working_pixbuf.get_width())
+        src_h = max(1, self.working_pixbuf.get_height())
+        ix = max(16.0, (alloc.width - img_w) / 2.0)
+        iy = max(16.0, (alloc.height - img_h) / 2.0)
+        scale_x = img_w / float(src_w)
+        scale_y = img_h / float(src_h)
+        px = int(round((wx - ix) / scale_x))
+        py = int(round((wy - iy) / scale_y))
+        if clamp:
+            px = max(0, min(src_w, px))
+            py = max(0, min(src_h, py))
+        return px, py
+
     def _on_button_press(self, widget, event):
-        if event.button in (1, 2) and self.scaled_pixbuf is not None:
+        if self.scaled_pixbuf is None or self.working_pixbuf is None:
+            return False
+
+        if self.crop_mode and event.button == 1:
+            # Double-click inside an existing crop rectangle applies the crop immediately
+            if event.type == Gdk.EventType._2BUTTON_PRESS and self.crop_rect is not None:
+                px, py = self._widget_to_image_coords(event.x, event.y, clamp=False)
+                cx, cy, cw, ch = self.crop_rect
+                if cx <= px <= cx + cw and cy <= py <= cy + ch:
+                    self.apply_crop()
+                    return True
+
+            if event.type == Gdk.EventType.BUTTON_PRESS:
+                sx, sy = self._widget_to_image_coords(event.x, event.y, clamp=True)
+                self._crop_selecting = True
+                self._crop_start_px = (sx, sy)
+                self.crop_rect = None
+                self.drawing_area.queue_draw()
+                self.emit("crop-changed")
+                return True
+
+        if self.crop_mode and event.button == 3:
+            # Right-click clears current selection or exits crop mode
+            if self.crop_rect is not None:
+                self.crop_rect = None
+                self._crop_selecting = False
+                self.drawing_area.queue_draw()
+                self.emit("crop-changed")
+            else:
+                self.cancel_crop()
+            return True
+
+        if event.button in (1, 2):
             self._dragging = True
             self._drag_start_x = event.x_root
             self._drag_start_y = event.y_root
@@ -933,12 +1253,35 @@ class MediaCanvas(Gtk.Box):
         return False
 
     def _on_button_release(self, widget, event):
+        if self._crop_selecting and event.button == 1:
+            self._crop_selecting = False
+            ex, ey = self._widget_to_image_coords(event.x, event.y, clamp=True)
+            sx, sy = self._crop_start_px
+            x0, x1 = min(sx, ex), max(sx, ex)
+            y0, y1 = min(sy, ey), max(sy, ey)
+            if (x1 - x0) >= 2 and (y1 - y0) >= 2:
+                self.set_crop_selection(x0, y0, x1 - x0, y1 - y0)
+            else:
+                self.crop_rect = None
+                self.drawing_area.queue_draw()
+                self.emit("crop-changed")
+            return True
+
         if event.button in (1, 2):
             self._dragging = False
             return True
         return False
 
     def _on_motion_notify(self, widget, event):
+        if self._crop_selecting and self.working_pixbuf is not None:
+            ex, ey = self._widget_to_image_coords(event.x, event.y, clamp=True)
+            sx, sy = self._crop_start_px
+            x0, x1 = min(sx, ex), max(sx, ex)
+            y0, y1 = min(sy, ey), max(sy, ey)
+            if (x1 - x0) >= 1 and (y1 - y0) >= 1:
+                self.set_crop_selection(x0, y0, x1 - x0, y1 - y0)
+            return True
+
         if self._dragging:
             dx = event.x_root - self._drag_start_x
             dy = event.y_root - self._drag_start_y
@@ -948,15 +1291,8 @@ class MediaCanvas(Gtk.Box):
             vadj.set_value(max(vadj.get_lower(), min(self._vadj_start - dy, vadj.get_upper() - vadj.get_page_size())))
             return True
 
-        if self.scaled_pixbuf is not None:
-            alloc = widget.get_allocation()
-            img_w = self.scaled_pixbuf.get_width()
-            img_h = self.scaled_pixbuf.get_height()
-            ix = max(16.0, (alloc.width - img_w) / 2.0)
-            iy = max(16.0, (alloc.height - img_h) / 2.0)
-            scale = self.get_scale_factor()
-            px = int((event.x - ix) / scale)
-            py = int((event.y - iy) / scale)
+        if self.scaled_pixbuf is not None and self.working_pixbuf is not None:
+            px, py = self._widget_to_image_coords(event.x, event.y, clamp=False)
             if 0 <= px < self.working_pixbuf.get_width() and 0 <= py < self.working_pixbuf.get_height():
                 self.emit("cursor-pixel", px, py)
         return False

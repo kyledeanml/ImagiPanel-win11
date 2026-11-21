@@ -267,6 +267,37 @@ class ImagiPanelWindow(Gtk.ApplicationWindow):
 
         hb.pack_start(self.transform_box)
 
+        # Crop Controls: Crop Mode Toggle, Apply Crop, Cancel Crop, Undo Crop
+        self.crop_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        Gtk.StyleContext.add_class(self.crop_box.get_style_context(), "linked")
+        self.crop_box.set_margin_start(6)
+
+        self._syncing_crop_btn = False
+        self.btn_crop = Gtk.ToggleButton(label="✂ Crop")
+        self.btn_crop.set_tooltip_text("Toggle Crop Tool — Drag on image to select region, Enter to apply, Esc to cancel (C)")
+        self.btn_crop.connect("toggled", self._on_crop_toggle_clicked)
+        self.crop_box.pack_start(self.btn_crop, False, False, 0)
+
+        self.btn_apply_crop = Gtk.Button(label="✓ Apply")
+        self.btn_apply_crop.set_tooltip_text("Apply Selected Crop Region (Enter / Double-Click)")
+        self.btn_apply_crop.connect("clicked", lambda b: self._with_canvas(lambda c: c.apply_crop()))
+        self.btn_apply_crop.set_no_show_all(True)
+        self.crop_box.pack_start(self.btn_apply_crop, False, False, 0)
+
+        self.btn_cancel_crop = Gtk.Button(label="✕")
+        self.btn_cancel_crop.set_tooltip_text("Cancel Crop Selection (Esc / Right-Click)")
+        self.btn_cancel_crop.connect("clicked", lambda b: self._with_canvas(lambda c: c.cancel_crop()))
+        self.btn_cancel_crop.set_no_show_all(True)
+        self.crop_box.pack_start(self.btn_cancel_crop, False, False, 0)
+
+        self.btn_undo_crop = Gtk.Button.new_from_icon_name("edit-undo-symbolic", Gtk.IconSize.BUTTON)
+        self.btn_undo_crop.set_tooltip_text("Undo Last Crop (Ctrl+Z)")
+        self.btn_undo_crop.connect("clicked", lambda b: self._with_canvas(lambda c: c.undo_crop()))
+        self.btn_undo_crop.set_sensitive(False)
+        self.crop_box.pack_start(self.btn_undo_crop, False, False, 0)
+
+        hb.pack_start(self.crop_box)
+
         # Right Controls: Menu, Info Sidebar Toggle, Fit / 1:1 / Retina Zoom
         btn_menu = Gtk.MenuButton()
         btn_menu.set_image(Gtk.Image.new_from_icon_name("open-menu-symbolic", Gtk.IconSize.BUTTON))
@@ -320,6 +351,9 @@ class ImagiPanelWindow(Gtk.ApplicationWindow):
 
         items = [
             ("Play / Pause Video (Space)", lambda: self._with_canvas(lambda c: c.toggle_video_playback())),
+            ("Toggle Crop Tool (C)", lambda: self.on_toggle_crop_mode()),
+            ("Apply Active Crop Selection (Enter)", lambda: self._with_canvas(lambda c: c.apply_crop())),
+            ("Undo Last Crop (Ctrl+Z)", lambda: self._with_canvas(lambda c: c.undo_crop())),
             ("Copy Image to Clipboard (Ctrl+C)", lambda: self.on_copy_image()),
             ("Toggle Fullscreen Mode (F11)", lambda: self.toggle_fullscreen()),
             ("Toggle Slideshow (F5)", lambda: self.toggle_slideshow()),
@@ -412,6 +446,7 @@ class ImagiPanelWindow(Gtk.ApplicationWindow):
         canvas.connect("zoom-changed", self._on_zoom_changed)
         canvas.connect("media-loaded", lambda c: self._sync_ui_to_canvas(c))
         canvas.connect("cursor-pixel", self._on_cursor_pixel)
+        canvas.connect("crop-changed", lambda c: self._sync_crop_ui(c))
 
         tab_box = self._create_tab_label(canvas)
         idx = self.notebook_tabs.append_page(canvas, tab_box)
@@ -494,7 +529,9 @@ class ImagiPanelWindow(Gtk.ApplicationWindow):
             )
 
         self.transform_box.set_sensitive(not canvas.is_video)
+        self.crop_box.set_sensitive(not canvas.is_video and canvas.working_pixbuf is not None)
         self.btn_save_as.set_sensitive(not canvas.is_video)
+        self._sync_crop_ui(canvas)
 
         if canvas.file_path and canvas.metadata:
             m = canvas.metadata
@@ -582,7 +619,45 @@ class ImagiPanelWindow(Gtk.ApplicationWindow):
 
     def _on_cursor_pixel(self, canvas, px, py):
         if canvas == self.get_current_canvas():
-            self.lbl_pixel_pos.set_text(f"X: {px}, Y: {py}")
+            if canvas.crop_rect is not None:
+                cx, cy, cw, ch = canvas.crop_rect
+                self.lbl_pixel_pos.set_text(f"Crop: {cw}×{ch} @ ({cx},{cy})  |  X: {px}, Y: {py}")
+            elif canvas.crop_mode:
+                self.lbl_pixel_pos.set_text(f"Crop Mode (drag to select)  |  X: {px}, Y: {py}")
+            else:
+                self.lbl_pixel_pos.set_text(f"X: {px}, Y: {py}")
+
+    def _on_crop_toggle_clicked(self, btn):
+        if self._syncing_crop_btn:
+            return
+        canvas = self.get_current_canvas()
+        if canvas:
+            canvas.set_crop_mode(btn.get_active())
+
+    def on_toggle_crop_mode(self):
+        canvas = self.get_current_canvas()
+        if canvas and not canvas.is_video and canvas.working_pixbuf is not None:
+            canvas.set_crop_mode(not canvas.crop_mode)
+
+    def _sync_crop_ui(self, canvas: MediaCanvas):
+        if canvas != self.get_current_canvas():
+            return
+        self._syncing_crop_btn = True
+        try:
+            self.btn_crop.set_active(bool(canvas.crop_mode))
+        finally:
+            self._syncing_crop_btn = False
+
+        has_rect = canvas.crop_rect is not None
+        self.btn_apply_crop.set_visible(has_rect)
+        self.btn_cancel_crop.set_visible(bool(canvas.crop_mode) or has_rect)
+        self.btn_undo_crop.set_sensitive(canvas.can_undo_crop())
+
+        if has_rect:
+            cx, cy, cw, ch = canvas.crop_rect
+            self.lbl_pixel_pos.set_text(f"Crop: {cw}×{ch} @ ({cx},{cy}) [Enter to Apply, Esc to Cancel]")
+        elif canvas.crop_mode:
+            self.lbl_pixel_pos.set_text("Crop Mode: Drag on image to select region [Esc to Cancel]")
 
     # --------------------------------------------------------------------------
     # Dialogs & Companion Actions
@@ -780,6 +855,15 @@ class ImagiPanelWindow(Gtk.ApplicationWindow):
             if key in (Gdk.KEY_f, Gdk.KEY_F):
                 self._with_canvas(lambda c: c.set_fit_to_window(not c.fit_to_window))
                 return True
+            if key in (Gdk.KEY_c, Gdk.KEY_C):
+                self.on_toggle_crop_mode()
+                return True
+            if key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and canvas and canvas.crop_rect is not None:
+                self._with_canvas(lambda c: c.apply_crop())
+                return True
+            if key == Gdk.KEY_Escape and canvas and (canvas.crop_mode or canvas.crop_rect is not None):
+                self._with_canvas(lambda c: c.cancel_crop())
+                return True
             if key in (Gdk.KEY_h, Gdk.KEY_H):
                 self._with_canvas(lambda c: c.flip_horizontal())
                 return True
@@ -812,6 +896,7 @@ class ImagiPanelWindow(Gtk.ApplicationWindow):
             ("s", Gdk.ModifierType.CONTROL_MASK, lambda: self.on_save_as()),
             ("s", Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK, lambda: self.on_save_as()),
             ("c", Gdk.ModifierType.CONTROL_MASK, lambda: self.on_copy_image()),
+            ("z", Gdk.ModifierType.CONTROL_MASK, lambda: self._with_canvas(lambda c: c.undo_crop())),
             ("w", Gdk.ModifierType.CONTROL_MASK, lambda: self.close_tab()),
             ("q", Gdk.ModifierType.CONTROL_MASK, lambda: self.close()),
             ("r", Gdk.ModifierType.CONTROL_MASK, lambda: self._with_canvas(lambda c: c.rotate_cw())),
