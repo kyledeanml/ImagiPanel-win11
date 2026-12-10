@@ -1,303 +1,631 @@
 #!/usr/bin/env python3
 """
-ImagiPanel - High-DPI Cairo Image, Vector, & GStreamer Video Canvas Component
+ImagiPanel - High-DPI Qt6 Image, Vector, & Native Video Canvas Component (Windows 11 Port)
 Provides smooth Retina zooming (10% to 800%), Ctrl + Mouse Wheel zoom,
-click-and-drag panning, animated GIF playback, SVG vector re-rasterization,
-native GStreamer video playback (MP4, MKV, WebM, AVI, MOV, FLV, WMV, MPEG, OGV)
-with timeline scrubbing, volume/mute, loop & playback speed controls,
-and the translucent ImagiPanel yoga-pad watermark.
+click-and-drag panning, animated GIF / WebP playback, true SVG vector re-rasterization,
+native Qt6 FFmpeg/Media Foundation video playback (MP4, MKV, WebM, AVI, MOV, FLV, WMV,
+MPEG, OGV) with timeline scrubbing, volume/mute, loop & playback speed controls,
+interactive neon cropping with multi-step undo, and the translucent yoga-pad watermark.
 """
 
 import math
 import os
 import stat
 import tempfile
-import cairo
-import gi
+from typing import Optional, Tuple
 
-gi.require_version('Gtk', '3.0')
-gi.require_version('Gdk', '3.0')
-gi.require_version('GdkPixbuf', '2.0')
+from PIL import Image, ImageOps
+from PySide6.QtCore import QBuffer, QByteArray, QEvent, QIODevice, QPoint, QRect, QRectF, QSize, Qt, QUrl, Signal
+from PySide6.QtGui import (
+    QColor,
+    QCursor,
+    QFont,
+    QFontMetrics,
+    QImage,
+    QImageReader,
+    QMovie,
+    QPainter,
+    QPen,
+    QPixmap,
+    QTransform,
+)
+from PySide6.QtSvg import QSvgRenderer
+from PySide6.QtWidgets import (
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QSlider,
+    QStackedWidget,
+    QStyle,
+    QStyleOptionSlider,
+    QVBoxLayout,
+    QWidget,
+)
 
-from gi.repository import Gtk, Gdk, GdkPixbuf, GLib, GObject
-from image_tools import MediaTools, MediaMetadata
+from icons import make_svg_icon
+from image_tools import MediaMetadata, MediaTools
+from win11_integration import is_windows_device_or_pipe_path
 
 try:
-    gi.require_version('Gst', '1.0')
-    from gi.repository import Gst
-    Gst.init(None)
-    HAS_GSTREAMER = True
+    from PySide6.QtMultimedia import QAudioOutput, QMediaMetaData, QMediaPlayer
+    from PySide6.QtMultimediaWidgets import QVideoWidget
+
+    HAS_MULTIMEDIA = True
 except Exception:
-    HAS_GSTREAMER = False
+    HAS_MULTIMEDIA = False
+    QAudioOutput = None
+    QMediaMetaData = None
+    QMediaPlayer = None
+    QVideoWidget = None
 
 
-class MediaCanvas(Gtk.Box):
+def _pil_to_qimage(pil_img: Image.Image) -> QImage:
+    """Safely convert a Pillow Image into an owned QImage copy."""
+    if pil_img.mode in ("RGBA", "LA", "PA", "RGBa", "La") or ("transparency" in pil_img.info):
+        rgba = pil_img.convert("RGBA")
+        data = rgba.tobytes("raw", "RGBA")
+        qimg = QImage(data, rgba.width, rgba.height, rgba.width * 4, QImage.Format.Format_RGBA8888)
+        return qimg.copy()
+    rgb = pil_img.convert("RGB")
+    data = rgb.tobytes("raw", "RGB")
+    qimg = QImage(data, rgb.width, rgb.height, rgb.width * 3, QImage.Format.Format_RGB888)
+    return qimg.copy()
+
+
+def _qimage_to_pil(qimg: QImage) -> Image.Image:
+    """Convert a QImage into a Pillow RGBA/RGB Image."""
+    if qimg.hasAlphaChannel():
+        conv = qimg.convertToFormat(QImage.Format.Format_RGBA8888)
+        ptr = bytes(conv.constBits())
+        return Image.frombytes("RGBA", (conv.width(), conv.height()), ptr, "raw", "RGBA", conv.bytesPerLine())
+    conv = qimg.convertToFormat(QImage.Format.Format_RGB888)
+    ptr = bytes(conv.constBits())
+    return Image.frombytes("RGB", (conv.width(), conv.height()), ptr, "raw", "RGB", conv.bytesPerLine())
+
+
+class _ClickSeekSlider(QSlider):
+    """Horizontal slider that supports instant click-to-seek anywhere along the groove."""
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            opt = QStyleOptionSlider()
+            self.initStyleOption(opt)
+            groove = self.style().subControlRect(
+                QStyle.ComplexControl.CC_Slider, opt, QStyle.SubControl.SC_SliderGroove, self
+            )
+            handle = self.style().subControlRect(
+                QStyle.ComplexControl.CC_Slider, opt, QStyle.SubControl.SC_SliderHandle, self
+            )
+            if groove.width() > 0:
+                span = max(1, groove.width() - handle.width())
+                pos = event.position().x() - groove.x() - (handle.width() / 2.0)
+                ratio = max(0.0, min(1.0, pos / float(span)))
+                val = int(round(self.minimum() + ratio * (self.maximum() - self.minimum())))
+                self.setValue(val)
+                self.sliderMoved.emit(val)
+        super().mousePressEvent(event)
+
+
+class _ImageSurfaceWidget(QWidget):
+    """Custom QPainter surface rendering the dark-slate backdrop, watermark, checkerboard, image, and crop overlay."""
+
+    def __init__(self, canvas: "MediaCanvas"):
+        super().__init__()
+        self._canvas = canvas
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.setMinimumSize(400, 300)
+
+    def _image_draw_rect(self) -> Tuple[float, float, float, float]:
+        if self._canvas.scaled_image is None:
+            return 16.0, 16.0, 0.0, 0.0
+        img_w = float(self._canvas.scaled_image.width())
+        img_h = float(self._canvas.scaled_image.height())
+        ix = max(16.0, (self.width() - img_w) / 2.0)
+        iy = max(16.0, (self.height() - img_h) / 2.0)
+        return ix, iy, img_w, img_h
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        w = self.width()
+        h = self.height()
+
+        # Deep dark slate background (#0a0e1a)
+        painter.fillRect(event.rect(), QColor(10, 14, 26))
+
+        # Translucent ImagiPanel yoga-pad watermark
+        wm = self._canvas._get_watermark_pixmap()
+        if wm is not None and not wm.isNull() and w >= 120 and h >= 120:
+            wm_w = wm.width() / wm.devicePixelRatio()
+            wm_h = wm.height() / wm.devicePixelRatio()
+            has_img = self._canvas.scaled_image is not None
+            wx = max(20.0, (w - wm_w) * 0.55) if has_img else (w - wm_w) / 2.0
+            wy = max(20.0, (h - wm_h) * 0.58) if has_img else (h - wm_h) / 2.0
+            painter.save()
+            painter.setOpacity(0.28 if has_img else 0.45)
+            painter.drawPixmap(int(round(wx)), int(round(wy)), wm)
+            painter.restore()
+
+        if self._canvas.scaled_image is None:
+            painter.end()
+            return
+
+        ix, iy, img_w, img_h = self._image_draw_rect()
+
+        # Transparency checkerboard behind images with alpha
+        if self._canvas.show_checkerboard and self._canvas.scaled_image.hasAlphaChannel():
+            self._draw_checkerboard(painter, ix, iy, img_w, img_h, event.rect())
+
+        # Subtle neon cyan frame around image
+        painter.save()
+        painter.setPen(QPen(QColor(0, 240, 255, 72), 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(QRectF(ix - 0.5, iy - 0.5, img_w + 1.0, img_h + 1.0))
+        painter.restore()
+
+        # Draw cached HiDPI pixmap or QImage
+        painter.save()
+        if (
+            self._canvas._svg_renderer is None
+            and self._canvas.get_scale_factor() >= 3.0
+        ):
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+        if self._canvas._display_pixmap is not None and not self._canvas._display_pixmap.isNull():
+            painter.drawPixmap(QRectF(ix, iy, img_w, img_h), self._canvas._display_pixmap, QRectF(self._canvas._display_pixmap.rect()))
+        else:
+            painter.drawImage(QRectF(ix, iy, img_w, img_h), self._canvas.scaled_image)
+        painter.restore()
+
+        # Interactive neon cropping overlay
+        if self._canvas.crop_mode or self._canvas.crop_rect is not None:
+            self._draw_crop_overlay(painter, ix, iy, img_w, img_h)
+
+        painter.end()
+
+    @staticmethod
+    def _draw_checkerboard(painter: QPainter, x: float, y: float, width: float, height: float, dirty: QRect):
+        tile = 12
+        img_rect = QRectF(x, y, width, height)
+        clip = img_rect.intersected(QRectF(dirty))
+        if clip.isEmpty():
+            return
+
+        painter.save()
+        painter.setClipRect(clip)
+        painter.fillRect(clip, QColor(20, 28, 46))
+
+        light = QColor(33, 46, 71)
+        start_c = max(0, int((clip.left() - x) // tile))
+        end_c = min(int(width // tile) + 2, int((clip.right() - x) // tile) + 2)
+        start_r = max(0, int((clip.top() - y) // tile))
+        end_r = min(int(height // tile) + 2, int((clip.bottom() - y) // tile) + 2)
+        for r in range(start_r, end_r):
+            first_c = start_c + ((r % 2) - (start_c % 2)) % 2
+            for c in range(first_c, end_c, 2):
+                painter.fillRect(QRectF(x + c * tile, y + r * tile, tile, tile), light)
+        painter.restore()
+
+    def _draw_crop_overlay(self, painter: QPainter, ix: float, iy: float, img_w: float, img_h: float):
+        if self._canvas.working_image is None:
+            return
+        src_w = max(1, self._canvas.working_image.width())
+        src_h = max(1, self._canvas.working_image.height())
+        scale_x = img_w / float(src_w)
+        scale_y = img_h / float(src_h)
+
+        if self._canvas.crop_rect is None:
+            # Armed crop mode: subtle dashed cyan frame
+            painter.save()
+            pen = QPen(QColor(0, 240, 255, 191), 1.5)
+            pen.setDashPattern([6.0, 4.0])
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(QRectF(ix + 0.5, iy + 0.5, img_w - 1.0, img_h - 1.0))
+            painter.restore()
+            return
+
+        cx, cy, cw, ch = self._canvas.crop_rect
+        sx = ix + cx * scale_x
+        sy = iy + cy * scale_y
+        sw = max(1.0, cw * scale_x)
+        sh = max(1.0, ch * scale_y)
+
+        # 1. Dimmed mask outside crop box
+        dim = QColor(10, 14, 26, 166)
+        if sy > iy:
+            painter.fillRect(QRectF(ix, iy, img_w, sy - iy), dim)
+        if sy + sh < iy + img_h:
+            painter.fillRect(QRectF(ix, sy + sh, img_w, (iy + img_h) - (sy + sh)), dim)
+        if sx > ix:
+            painter.fillRect(QRectF(ix, sy, sx - ix, sh), dim)
+        if sx + sw < ix + img_w:
+            painter.fillRect(QRectF(sx + sw, sy, (ix + img_w) - (sx + sw), sh), dim)
+
+        # 2. Rule-of-thirds guides inside crop box
+        if sw >= 36.0 and sh >= 36.0:
+            painter.save()
+            guide_pen = QPen(QColor(0, 240, 255, 72), 1.0)
+            guide_pen.setDashPattern([3.0, 3.0])
+            painter.setPen(guide_pen)
+            for step in (1.0 / 3.0, 2.0 / 3.0):
+                vx = sx + sw * step
+                vy = sy + sh * step
+                painter.drawLine(int(round(vx)), int(round(sy)), int(round(vx)), int(round(sy + sh)))
+                painter.drawLine(int(round(sx)), int(round(vy)), int(round(sx + sw)), int(round(vy)))
+            painter.restore()
+
+        # 3. Neon cyan crop rectangle border
+        painter.save()
+        painter.setPen(QPen(QColor(0, 240, 255, 242), 1.8))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(QRectF(sx, sy, sw, sh))
+
+        # 4. Bold corner L-handles
+        handle_len = min(14.0, max(6.0, min(sw, sh) * 0.25))
+        painter.setPen(QPen(QColor(0, 240, 255, 255), 3.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.SquareCap))
+        corners = [
+            (sx, sy + handle_len, sx, sy, sx + handle_len, sy),
+            (sx + sw - handle_len, sy, sx + sw, sy, sx + sw, sy + handle_len),
+            (sx, sy + sh - handle_len, sx, sy + sh, sx + handle_len, sy + sh),
+            (sx + sw - handle_len, sy + sh, sx + sw, sy + sh, sx + sw, sy + sh - handle_len),
+        ]
+        for x1, y1, x2, y2, x3, y3 in corners:
+            painter.drawLine(int(round(x1)), int(round(y1)), int(round(x2)), int(round(y2)))
+            painter.drawLine(int(round(x2)), int(round(y2)), int(round(x3)), int(round(y3)))
+
+        # 5. Live monospace pixel dimension badge
+        label = f"{cw} × {ch} px"
+        font = QFont("Consolas", 9, QFont.Weight.Bold)
+        font.setStyleHint(QFont.StyleHint.Monospace)
+        painter.setFont(font)
+        fm = QFontMetrics(font)
+        bw = float(fm.horizontalAdvance(label)) + 12.0
+        bh = 20.0
+        bx = max(ix, min(sx, ix + img_w - bw))
+        by = sy - bh - 4.0 if (sy - bh - 4.0) >= 4.0 else sy + 4.0
+
+        badge_rect = QRectF(bx, by, bw, bh)
+        painter.fillRect(badge_rect, QColor(11, 15, 25, 235))
+        painter.setPen(QPen(QColor(0, 240, 255, 217), 1.0))
+        painter.drawRect(badge_rect)
+
+        painter.setPen(QColor(255, 255, 255, 250))
+        painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, label)
+        painter.restore()
+
+    def mousePressEvent(self, event):
+        self._canvas._handle_mouse_press(event)
+
+    def mouseDoubleClickEvent(self, event):
+        self._canvas._handle_mouse_double_click(event)
+
+    def mouseMoveEvent(self, event):
+        self._canvas._handle_mouse_move(event)
+
+    def mouseReleaseEvent(self, event):
+        self._canvas._handle_mouse_release(event)
+
+
+class MediaCanvas(QWidget):
     """
-    Retina-optimized image, vector, and video canvas widget with:
-    - Translucent ImagiPanel watermark (darker-blue open human profile with wispy lines on a yoga pad)
+    Retina-optimized image, vector, and video canvas widget for Windows 11 with:
+    - Translucent ImagiPanel watermark (open human profile with wispy lines on a yoga pad)
     - Ctrl + Mouse Wheel smooth zooming (10% to 800%)
     - Fit-to-Window & 1:1 Actual Pixels modes
     - Click-and-drag panning
-    - Animated GIF playback via GdkPixbufAnimationIter
-    - Crisp SVG vector re-rendering at high zoom levels
-    - Native GStreamer video player (`gtksink` + `playbin`) for MP4, MKV, WebM, AVI, MOV, etc.
+    - Animated GIF / WebP playback via QMovie
+    - Crisp SVG / SVGZ vector re-rendering at high zoom levels
+    - Native Qt6 multimedia video player (MP4, MKV, WebM, AVI, MOV, FLV, WMV, MPEG, OGV, etc.)
+    - Interactive neon cropping with rule-of-thirds guides and 10-step undo stack
     """
 
-    __gsignals__ = {
-        'zoom-changed': (GObject.SignalFlags.RUN_FIRST, None, (int,)),
-        'media-loaded': (GObject.SignalFlags.RUN_FIRST, None, ()),
-        'cursor-pixel': (GObject.SignalFlags.RUN_FIRST, None, (int, int)),
-        'crop-changed': (GObject.SignalFlags.RUN_FIRST, None, ()),
-    }
+    zoom_changed = Signal(int)
+    media_loaded = Signal()
+    cursor_pixel = Signal(int, int)
+    crop_changed = Signal()
+    media_error = Signal(str)
 
     ZOOM_STEPS = [
         0.10, 0.15, 0.20, 0.25, 0.33, 0.50, 0.67, 0.75, 0.90,
         1.00,
-        1.10, 1.25, 1.50, 1.75, 2.00, 2.50, 3.00, 4.00, 5.00, 6.00, 8.00
+        1.10, 1.25, 1.50, 1.75, 2.00, 2.50, 3.00, 4.00, 5.00, 6.00, 8.00,
     ]
     DEFAULT_ZOOM_INDEX = 9  # 1.00 (100%)
+    PLAYBACK_SPEEDS = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
     MAX_IMAGE_FILE_BYTES = 250 * 1024 * 1024  # 250 MB safety limit for still/animated images
     MAX_SOURCE_DIMENSION = 16384              # Max single raster dimension (px)
     MAX_SOURCE_PIXELS = 100_000_000           # 100 MP decompression-bomb cap
-    MAX_SCALED_DIMENSION = 8192               # Max zoomed pixbuf dimension (px)
-    MAX_SCALED_PIXELS = 36_000_000            # Max zoomed pixbuf area (~144 MB RGBA cap)
-    _watermark_pixbuf = None
+    MAX_SCALED_DIMENSION = 8192               # Max zoomed image dimension (px)
+    MAX_SCALED_PIXELS = 36_000_000            # Max zoomed image area (~144 MB RGBA cap)
+
+    _watermark_image: Optional[QImage] = None
+    _watermark_pixmap: Optional[QPixmap] = None
     _watermark_loaded = False
 
-    def __init__(self, file_path: str = None):
-        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+    def __init__(self, file_path: Optional[str] = None, parent: Optional[QWidget] = None):
+        super().__init__(parent)
 
-        self.file_path = None
-        self.orig_pixbuf = None
-        self.working_pixbuf = None
-        self.scaled_pixbuf = None
-        self.metadata: MediaMetadata = None
+        self.file_path: Optional[str] = None
+        self.orig_image: Optional[QImage] = None
+        self.working_image: Optional[QImage] = None
+        self.scaled_image: Optional[QImage] = None
+        self._display_pixmap: Optional[QPixmap] = None
+        self._svg_renderer: Optional[QSvgRenderer] = None
+        self._is_cropped: bool = False
+        self.metadata: Optional[MediaMetadata] = None
 
-        # Animated GIF state
-        self.animation = None
-        self.anim_iter = None
-        self._anim_timeout_id = None
-        self.is_animated = False
+        # Animated GIF / WebP state
+        self._movie: Optional[QMovie] = None
+        self._movie_buffer: Optional[QBuffer] = None
+        self._movie_bytes: Optional[QByteArray] = None
+        self.is_animated: bool = False
 
-        # Video state (GStreamer)
-        self.is_video = False
-        self.playbin = None
-        self.gtksink = None
-        self.video_widget = None
-        self.video_playing = False
-        self.video_loop = False
-        self.video_duration_ns = 0
-        self._video_tick_id = None
-        self._updating_slider = False
-        self._bus_watch_added = False
+        # Video state (Qt6 Multimedia)
+        self.is_video: bool = False
+        self.player: Optional[QMediaPlayer] = None
+        self.audio_output: Optional[QAudioOutput] = None
+        self.video_widget: Optional[QVideoWidget] = None
+        self.video_playing: bool = False
+        self.video_loop: bool = False
+        self.video_duration_ms: int = 0
+        self._speed_index: int = 2  # 1.0x
+        self._seeking_slider: bool = False
 
         # View state
-        self.zoom_index = self.DEFAULT_ZOOM_INDEX
-        self.fit_to_window = True
-        self.show_checkerboard = True
-        self.rotation_angle = 0  # 0, 90, 180, 270
-        self.flipped_h = False
-        self.flipped_v = False
-        self._last_scroll_zoom_time = 0
+        self.zoom_index: int = self.DEFAULT_ZOOM_INDEX
+        self.fit_to_window: bool = True
+        self.show_checkerboard: bool = True
+        self.rotation_angle: int = 0  # 0, 90, 180, 270
+        self.flipped_h: bool = False
+        self.flipped_v: bool = False
+        self._wheel_angle_accum: int = 0
 
         # Panning state
-        self._dragging = False
-        self._drag_start_x = 0.0
-        self._drag_start_y = 0.0
-        self._hadj_start = 0.0
-        self._vadj_start = 0.0
+        self._dragging: bool = False
+        self._drag_start_global = QPoint(0, 0)
+        self._hval_start: int = 0
+        self._vval_start: int = 0
 
         # Cropping state
-        self.crop_mode = False
-        self.crop_rect = None  # Optional[Tuple[int, int, int, int]] -> (x, y, w, h) in working_pixbuf coords
-        self._crop_selecting = False
-        self._crop_start_px = (0, 0)
+        self.crop_mode: bool = False
+        self.crop_rect: Optional[Tuple[int, int, int, int]] = None
+        self._crop_selecting: bool = False
+        self._crop_start_px: Tuple[int, int] = (0, 0)
         self._crop_undo_stack = []
 
-        # Stack switching between 'image' and 'video'
-        self.mode_stack = Gtk.Stack()
-        self.mode_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
-        self.mode_stack.set_transition_duration(80)
-        self.pack_start(self.mode_stack, True, True, 0)
+        # Layout & Mode Stack ('image' vs 'video')
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        self.mode_stack = QStackedWidget()
+        root_layout.addWidget(self.mode_stack)
 
         # 1. Image & Vector Scrolled Canvas
-        self.scrolled_image = Gtk.ScrolledWindow()
-        self.scrolled_image.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        self.scrolled_image.set_shadow_type(Gtk.ShadowType.NONE)
+        self.scrolled_image = QScrollArea()
+        self.scrolled_image.setWidgetResizable(False)
+        self.scrolled_image.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.scrolled_image.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.scrolled_image.setStyleSheet("QScrollArea { background-color: #0a0e1a; border: none; }")
 
-        self.drawing_area = Gtk.DrawingArea()
-        self.drawing_area.set_can_focus(True)
-        self.scrolled_image.add(self.drawing_area)
-        self.mode_stack.add_named(self.scrolled_image, "image")
+        self.drawing_area = _ImageSurfaceWidget(self)
+        self.scrolled_image.setWidget(self.drawing_area)
+        self.scrolled_image.viewport().installEventFilter(self)
+        self.drawing_area.installEventFilter(self)
+        self.mode_stack.addWidget(self.scrolled_image)  # index 0: image
 
-        # 2. Video Player View (GStreamer gtksink + Media Control Bar)
-        self._build_video_view()
-
-        self._setup_events()
-        self.show_all()
-        self.mode_stack.set_visible_child_name("image")
+        # 2. Native Video Player View
+        self._build_video_view()  # index 1: video
+        self.mode_stack.setCurrentIndex(0)
 
         if file_path and os.path.isfile(os.path.expanduser(file_path)):
             self.load_media(os.path.abspath(os.path.expanduser(file_path)))
 
     def _build_video_view(self):
-        self.video_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.video_container = QWidget()
+        self.video_container.setStyleSheet("background-color: #0a0e1a;")
+        vlayout = QVBoxLayout(self.video_container)
+        vlayout.setContentsMargins(0, 0, 0, 0)
+        vlayout.setSpacing(0)
 
-        self.video_scrolled = Gtk.ScrolledWindow()
-        self.video_scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        self.video_scrolled.set_shadow_type(Gtk.ShadowType.NONE)
+        self.video_scrolled = QScrollArea()
+        self.video_scrolled.setWidgetResizable(True)
+        self.video_scrolled.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.video_scrolled.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.video_scrolled.setStyleSheet("QScrollArea { background-color: #0a0e1a; border: none; }")
+        self.video_scrolled.viewport().installEventFilter(self)
 
-        self.video_stage = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        if HAS_GSTREAMER:
+        if HAS_MULTIMEDIA:
             try:
-                self.playbin = Gst.ElementFactory.make("playbin", "player")
-                self.gtksink = Gst.ElementFactory.make("gtksink", "sink")
-                if self.playbin and self.gtksink:
-                    self.playbin.set_property("video-sink", self.gtksink)
-                    self.video_widget = self.gtksink.get_property("widget")
-                    if self.video_widget:
-                        self.video_widget.set_hexpand(True)
-                        self.video_widget.set_vexpand(True)
-                        self.video_stage.pack_start(self.video_widget, True, True, 0)
+                self.player = QMediaPlayer(self)
+                self.audio_output = QAudioOutput(self)
+                self.audio_output.setVolume(0.85)
+                self.player.setAudioOutput(self.audio_output)
 
-                    bus = self.playbin.get_bus()
-                    bus.add_signal_watch()
-                    self._bus_watch_added = True
-                    bus.connect("message::eos", self._on_gst_eos)
-                    bus.connect("message::error", self._on_gst_error)
-                    bus.connect("message::async-done", self._on_gst_async_done)
+                self.video_widget = QVideoWidget()
+                self.video_widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+                self.video_widget.setStyleSheet("background-color: #050811;")
+                self.video_widget.installEventFilter(self)
+                self.player.setVideoOutput(self.video_widget)
+
+                self.player.durationChanged.connect(self._on_video_duration_changed)
+                self.player.positionChanged.connect(self._on_video_position_changed)
+                self.player.playbackStateChanged.connect(self._on_video_state_changed)
+                self.player.mediaStatusChanged.connect(self._on_video_status_changed)
+                self.player.metaDataChanged.connect(self._on_video_metadata_changed)
+                self.player.errorOccurred.connect(self._on_video_error)
+
+                self.video_scrolled.setWidget(self.video_widget)
             except Exception:
-                self.playbin = None
+                self.player = None
+                self.video_widget = None
 
         if self.video_widget is None:
-            lbl_fallback = Gtk.Label(label="Video playback requires GStreamer gtksink.")
-            self.video_stage.pack_start(lbl_fallback, True, True, 0)
+            fallback = QLabel("Video playback requires PySide6 QtMultimedia.")
+            fallback.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.video_scrolled.setWidget(fallback)
 
-        self.video_scrolled.add(self.video_stage)
-        self.video_box.pack_start(self.video_scrolled, True, True, 0)
+        vlayout.addWidget(self.video_scrolled, 1)
 
         # Video Transport & Timeline Control Bar
-        ctrl_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        ctrl_bar.set_margin_start(12)
-        ctrl_bar.set_margin_end(12)
-        ctrl_bar.set_margin_top(6)
-        ctrl_bar.set_margin_bottom(6)
+        ctrl_bar = QWidget()
+        ctrl_bar.setObjectName("videoControlBar")
+        ctrl_layout = QHBoxLayout(ctrl_bar)
+        ctrl_layout.setContentsMargins(12, 6, 12, 6)
+        ctrl_layout.setSpacing(8)
 
-        self.btn_vid_play = Gtk.Button.new_from_icon_name("media-playback-start-symbolic", Gtk.IconSize.BUTTON)
-        self.btn_vid_play.set_tooltip_text("Play / Pause Video (Space)")
-        self.btn_vid_play.connect("clicked", lambda b: self.toggle_video_playback())
-        ctrl_bar.pack_start(self.btn_vid_play, False, False, 0)
+        self.btn_vid_play = QPushButton()
+        self.btn_vid_play.setIcon(make_svg_icon("play"))
+        self.btn_vid_play.setToolTip("Play / Pause Video (Space)")
+        self.btn_vid_play.setFixedSize(32, 28)
+        self.btn_vid_play.clicked.connect(self.toggle_video_playback)
+        ctrl_layout.addWidget(self.btn_vid_play)
 
-        btn_vid_stop = Gtk.Button.new_from_icon_name("media-playback-stop-symbolic", Gtk.IconSize.BUTTON)
-        btn_vid_stop.set_tooltip_text("Stop & Rewind Video")
-        btn_vid_stop.connect("clicked", lambda b: self.stop_video(rewind=True))
-        ctrl_bar.pack_start(btn_vid_stop, False, False, 0)
+        btn_vid_stop = QPushButton()
+        btn_vid_stop.setIcon(make_svg_icon("stop"))
+        btn_vid_stop.setToolTip("Stop & Rewind Video")
+        btn_vid_stop.setFixedSize(32, 28)
+        btn_vid_stop.clicked.connect(lambda: self.stop_video(rewind=True))
+        ctrl_layout.addWidget(btn_vid_stop)
 
-        btn_seek_back = Gtk.Button.new_from_icon_name("media-seek-backward-symbolic", Gtk.IconSize.BUTTON)
-        btn_seek_back.set_tooltip_text("Seek Backward 5s")
-        btn_seek_back.connect("clicked", lambda b: self.seek_relative(-5.0))
-        ctrl_bar.pack_start(btn_seek_back, False, False, 0)
+        btn_seek_back = QPushButton()
+        btn_seek_back.setIcon(make_svg_icon("seek_back"))
+        btn_seek_back.setToolTip("Seek Backward 5s (Left)")
+        btn_seek_back.setFixedSize(32, 28)
+        btn_seek_back.clicked.connect(lambda: self.seek_relative(-5.0))
+        ctrl_layout.addWidget(btn_seek_back)
 
-        btn_seek_fwd = Gtk.Button.new_from_icon_name("media-seek-forward-symbolic", Gtk.IconSize.BUTTON)
-        btn_seek_fwd.set_tooltip_text("Seek Forward 5s")
-        btn_seek_fwd.connect("clicked", lambda b: self.seek_relative(5.0))
-        ctrl_bar.pack_start(btn_seek_fwd, False, False, 0)
+        btn_seek_fwd = QPushButton()
+        btn_seek_fwd.setIcon(make_svg_icon("seek_fwd"))
+        btn_seek_fwd.setToolTip("Seek Forward 5s (Right)")
+        btn_seek_fwd.setFixedSize(32, 28)
+        btn_seek_fwd.clicked.connect(lambda: self.seek_relative(5.0))
+        ctrl_layout.addWidget(btn_seek_fwd)
 
-        self.lbl_vid_time = Gtk.Label(label="00:00 / 00:00")
-        ctrl_bar.pack_start(self.lbl_vid_time, False, False, 4)
+        self.lbl_vid_time = QLabel("00:00 / 00:00")
+        self.lbl_vid_time.setMinimumWidth(92)
+        ctrl_layout.addWidget(self.lbl_vid_time)
 
-        self.vid_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.0, 100.0, 0.5)
-        self.vid_scale.set_draw_value(False)
-        self.vid_scale.set_hexpand(True)
-        self.vid_scale.connect("value-changed", self._on_video_slider_changed)
-        ctrl_bar.pack_start(self.vid_scale, True, True, 4)
+        self.vid_slider = _ClickSeekSlider(Qt.Orientation.Horizontal)
+        self.vid_slider.setRange(0, 1000)
+        self.vid_slider.setValue(0)
+        self.vid_slider.sliderPressed.connect(self._on_slider_pressed)
+        self.vid_slider.sliderReleased.connect(self._on_slider_released)
+        self.vid_slider.sliderMoved.connect(self._on_slider_moved)
+        ctrl_layout.addWidget(self.vid_slider, 1)
 
-        self.chk_vid_loop = Gtk.ToggleButton(label="Loop")
-        self.chk_vid_loop.set_tooltip_text("Loop Video Playback (L)")
-        self.chk_vid_loop.connect("toggled", lambda b: setattr(self, "video_loop", b.get_active()))
-        ctrl_bar.pack_end(self.chk_vid_loop, False, False, 0)
+        self.btn_vid_speed = QPushButton("1.0x")
+        self.btn_vid_speed.setToolTip("Cycle Playback Speed (0.5x – 2.0x)")
+        self.btn_vid_speed.setFixedHeight(28)
+        self.btn_vid_speed.setMinimumWidth(46)
+        self.btn_vid_speed.clicked.connect(self.cycle_playback_speed)
+        ctrl_layout.addWidget(self.btn_vid_speed)
 
-        self.vol_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.0, 1.0, 0.05)
-        self.vol_scale.set_draw_value(False)
-        self.vol_scale.set_value(0.85)
-        self.vol_scale.set_size_request(90, -1)
-        self.vol_scale.set_tooltip_text("Audio Volume")
-        self.vol_scale.connect("value-changed", self._on_volume_changed)
-        ctrl_bar.pack_end(self.vol_scale, False, False, 0)
+        self.btn_mute = QPushButton()
+        self.btn_mute.setCheckable(True)
+        self.btn_mute.setIcon(make_svg_icon("volume"))
+        self.btn_mute.setToolTip("Mute / Unmute Audio (M)")
+        self.btn_mute.setFixedSize(32, 28)
+        self.btn_mute.toggled.connect(self._on_mute_toggled)
+        ctrl_layout.addWidget(self.btn_mute)
 
-        self.btn_mute = Gtk.ToggleButton()
-        self.btn_mute.set_image(Gtk.Image.new_from_icon_name("audio-volume-high-symbolic", Gtk.IconSize.BUTTON))
-        self.btn_mute.set_tooltip_text("Mute / Unmute Audio (M)")
-        self.btn_mute.connect("toggled", self._on_mute_toggled)
-        ctrl_bar.pack_end(self.btn_mute, False, False, 0)
+        self.vol_slider = _ClickSeekSlider(Qt.Orientation.Horizontal)
+        self.vol_slider.setRange(0, 100)
+        self.vol_slider.setValue(85)
+        self.vol_slider.setFixedWidth(90)
+        self.vol_slider.setToolTip("Audio Volume")
+        self.vol_slider.valueChanged.connect(self._on_volume_changed)
+        ctrl_layout.addWidget(self.vol_slider)
 
-        self.video_box.pack_start(ctrl_bar, False, False, 0)
-        self.mode_stack.add_named(self.video_box, "video")
+        self.chk_vid_loop = QPushButton("Loop")
+        self.chk_vid_loop.setCheckable(True)
+        self.chk_vid_loop.setToolTip("Loop Video Playback (L)")
+        self.chk_vid_loop.setFixedHeight(28)
+        self.chk_vid_loop.toggled.connect(self._on_loop_toggled)
+        ctrl_layout.addWidget(self.chk_vid_loop)
 
-    def _setup_events(self):
-        mask = (
-            Gdk.EventMask.SCROLL_MASK
-            | Gdk.EventMask.SMOOTH_SCROLL_MASK
-            | Gdk.EventMask.BUTTON_PRESS_MASK
-            | Gdk.EventMask.BUTTON_RELEASE_MASK
-            | Gdk.EventMask.POINTER_MOTION_MASK
-        )
-        for w in (self, self.scrolled_image, self.drawing_area, self.video_scrolled):
-            w.add_events(mask)
-            w.connect("scroll-event", self._on_scroll_event)
+        vlayout.addWidget(ctrl_bar)
+        self.mode_stack.addWidget(self.video_container)
 
-        if self.video_widget is not None:
-            self.video_widget.add_events(mask)
-            self.video_widget.connect("scroll-event", self._on_scroll_event)
-
-        self.drawing_area.connect("draw", self._on_draw)
-        self.drawing_area.connect("button-press-event", self._on_button_press)
-        self.drawing_area.connect("button-release-event", self._on_button_release)
-        self.drawing_area.connect("motion-notify-event", self._on_motion_notify)
-        self.scrolled_image.connect("size-allocate", self._on_size_allocate)
-
+    # --------------------------------------------------------------------------
+    # Watermark Asset Loader
+    # --------------------------------------------------------------------------
     @classmethod
-    def _get_watermark_pixbuf(cls):
-        """Load and cache the official ImagiPanel SVG (translucent blue frame & play lens on yoga pad)."""
+    def _get_watermark_image(cls) -> Optional[QImage]:
+        """Load and cache the official ImagiPanel SVG watermark as a crisp 340x340 QImage."""
         if not cls._watermark_loaded:
             cls._watermark_loaded = True
             svg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "imagipanel.svg")
-            if os.path.exists(svg_path):
+            if os.path.isfile(svg_path):
                 try:
-                    cls._watermark_pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(
-                        svg_path, 340, 340, True
-                    )
+                    with open(svg_path, "rb") as f:
+                        data = f.read()
+                    renderer = QSvgRenderer(QByteArray(data))
+                    if renderer.isValid():
+                        img = QImage(340, 340, QImage.Format.Format_ARGB32_Premultiplied)
+                        img.fill(Qt.GlobalColor.transparent)
+                        painter = QPainter(img)
+                        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+                        renderer.render(painter, QRectF(0, 0, 340, 340))
+                        painter.end()
+                        cls._watermark_image = img
                 except Exception:
-                    cls._watermark_pixbuf = None
-        return cls._watermark_pixbuf
+                    cls._watermark_image = None
+        return cls._watermark_image
+
+    @classmethod
+    def _get_watermark_pixmap(cls) -> Optional[QPixmap]:
+        if cls._watermark_pixmap is None:
+            img = cls._get_watermark_image()
+            if img is not None and not img.isNull():
+                cls._watermark_pixmap = QPixmap.fromImage(img)
+        return cls._watermark_pixmap
 
     # --------------------------------------------------------------------------
-    # Media Loading (Images, Vectors, Animated GIFs, and Videos)
+    # Media Loading (Images, Vectors, Animated GIFs/WebPs, and Videos)
     # --------------------------------------------------------------------------
     def stop_all_media(self):
         self.stop_animation()
         self.stop_video(rewind=False)
 
     def cleanup(self):
-        """Release animation timers, GStreamer pipeline state, and bus signal watch."""
+        """Release animation timers, QMovie, and QtMultimedia pipeline cleanly."""
         self.stop_all_media()
-        if HAS_GSTREAMER and self.playbin is not None:
+        if self.player is not None:
             try:
-                if self._bus_watch_added:
-                    bus = self.playbin.get_bus()
-                    if bus is not None:
-                        bus.remove_signal_watch()
-                    self._bus_watch_added = False
-                self.playbin.set_state(Gst.State.NULL)
+                self.player.stop()
+                self.player.setSource(QUrl())
             except Exception:
                 pass
 
     def stop_animation(self):
-        if self._anim_timeout_id is not None:
-            GLib.source_remove(self._anim_timeout_id)
-            self._anim_timeout_id = None
-        self.animation = None
-        self.anim_iter = None
+        if self._movie is not None:
+            try:
+                self._movie.stop()
+                self._movie.frameChanged.disconnect(self._on_movie_frame_changed)
+            except Exception:
+                pass
+            try:
+                self._movie.setDevice(None)
+                self._movie.setFileName("")
+            except Exception:
+                pass
+            self._movie.deleteLater()
+            self._movie = None
+        if self._movie_buffer is not None:
+            try:
+                self._movie_buffer.close()
+                self._movie_buffer.deleteLater()
+            except Exception:
+                pass
+            self._movie_buffer = None
+        self._movie_bytes = None
         self.is_animated = False
 
     def load_media(self, path: str) -> bool:
@@ -306,6 +634,9 @@ class MediaCanvas(Gtk.Box):
             raise ValueError("Invalid media path.")
         if "\x00" in path:
             raise ValueError("Null byte in media path.")
+        if is_windows_device_or_pipe_path(path):
+            raise ValueError(f"Refusing to open Windows device or named pipe: {path}")
+
         abs_path = os.path.abspath(path)
         if not os.path.exists(abs_path):
             raise FileNotFoundError(f"Media file not found: {abs_path}")
@@ -313,6 +644,8 @@ class MediaCanvas(Gtk.Box):
         abs_path = MediaTools.verify_regular_media_file(abs_path, max_bytes=max_bytes)
 
         self.file_path = abs_path
+        self._svg_renderer = None
+        self._is_cropped = False
         self.rotation_angle = 0
         self.flipped_h = False
         self.flipped_v = False
@@ -320,6 +653,7 @@ class MediaCanvas(Gtk.Box):
         self.crop_rect = None
         self._crop_selecting = False
         self._crop_undo_stack.clear()
+        self._update_cursor()
 
         if MediaTools.is_video_file(abs_path):
             return self._load_video_file(abs_path)
@@ -330,40 +664,57 @@ class MediaCanvas(Gtk.Box):
 
     def _load_video_file(self, abs_path: str) -> bool:
         self.is_video = True
-        self.orig_pixbuf = None
-        self.working_pixbuf = None
-        self.scaled_pixbuf = None
+        self.orig_image = None
+        self.working_image = None
+        self.scaled_image = None
+        self._display_pixmap = None
         self.fit_to_window = True
         self.zoom_index = self.DEFAULT_ZOOM_INDEX
+        self.video_duration_ms = 0
+        self._speed_index = 2
+        self.btn_vid_speed.setText("1.0x")
+        self.lbl_vid_time.setText("00:00 / 00:00")
+        self.vid_slider.setValue(0)
 
         self.metadata = MediaTools.inspect_media(abs_path)
-        self.mode_stack.set_visible_child_name("video")
+        self.mode_stack.setCurrentIndex(1)
 
-        if HAS_GSTREAMER and self.playbin is not None:
-            uri = GLib.filename_to_uri(abs_path, None)
-            self.playbin.set_state(Gst.State.NULL)
-            self.playbin.set_property("uri", uri)
-            self.playbin.set_property("volume", self.vol_scale.get_value())
-            self.playbin.set_property("mute", self.btn_mute.get_active())
-            self.playbin.set_state(Gst.State.PLAYING)
+        if HAS_MULTIMEDIA and self.player is not None:
+            url = QUrl.fromLocalFile(abs_path)
+            self.player.stop()
+            self.player.setSource(url)
+            self.player.setPlaybackRate(1.0)
+            self.player.setLoops(QMediaPlayer.Loops.Infinite if self.video_loop else 1)
+            if self.audio_output is not None:
+                self.audio_output.setVolume(self.vol_slider.value() / 100.0)
+                self.audio_output.setMuted(self.btn_mute.isChecked())
+            self.player.play()
             self.video_playing = True
-            self.btn_vid_play.set_image(
-                Gtk.Image.new_from_icon_name("media-playback-pause-symbolic", Gtk.IconSize.BUTTON)
-            )
-            if self._video_tick_id is None:
-                self._video_tick_id = GLib.timeout_add(200, self._on_video_tick)
+            self.btn_vid_play.setIcon(make_svg_icon("pause"))
 
-        self.emit("media-loaded")
+        self._rebuild_scaled_image()
+        self.media_loaded.emit()
         return True
+
+    def _render_svg_to_image(self, renderer: QSvgRenderer, target_w: int, target_h: int) -> QImage:
+        img = QImage(target_w, target_h, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(img)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        renderer.render(painter, QRectF(0.0, 0.0, float(target_w), float(target_h)))
+        painter.end()
+        return img
 
     def _load_image_file(self, abs_path: str) -> bool:
         abs_path = MediaTools.verify_regular_media_file(abs_path, max_bytes=self.MAX_IMAGE_FILE_BYTES)
         self.is_video = False
-        self.mode_stack.set_visible_child_name("image")
+        self.mode_stack.setCurrentIndex(0)
 
         ext = os.path.splitext(abs_path)[1].lower()
         is_vec = MediaTools.is_vector_file(abs_path)
-        fmt_info, info_w, info_h = GdkPixbuf.Pixbuf.get_file_info(abs_path)
+        _, _, info_w, info_h, _, _ = MediaTools.probe_image_header(abs_path)
+
         if not is_vec and info_w > 0 and info_h > 0:
             if (
                 info_w > self.MAX_SOURCE_DIMENSION
@@ -375,194 +726,261 @@ class MediaCanvas(Gtk.Box):
                     f"({self.MAX_SOURCE_DIMENSION}px / {self.MAX_SOURCE_PIXELS:,} pixels)."
                 )
 
-        if ext == ".gif":
-            anim = GdkPixbuf.PixbufAnimation.new_from_file(abs_path)
-            if anim and not anim.is_static_image():
-                if (
-                    anim.get_width() > self.MAX_SOURCE_DIMENSION
-                    or anim.get_height() > self.MAX_SOURCE_DIMENSION
-                    or (anim.get_width() * anim.get_height()) > self.MAX_SOURCE_PIXELS
-                ):
-                    raise ValueError("Animated GIF dimensions exceed safety limits.")
-                self.animation = anim
-                self.anim_iter = anim.get_iter(None)
-                self.is_animated = True
-                self.orig_pixbuf = self.anim_iter.get_pixbuf()
-                self._schedule_next_frame()
-            else:
-                self.orig_pixbuf = GdkPixbuf.Pixbuf.new_from_file(abs_path)
-        elif is_vec and (info_w > 4096 or info_h > 4096 or (info_w * info_h) > 16_777_216):
-            self.orig_pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(
-                abs_path, 2048, 2048, True
-            )
-        else:
-            self.orig_pixbuf = GdkPixbuf.Pixbuf.new_from_file(abs_path)
-            try:
-                oriented = self.orig_pixbuf.apply_embedded_orientation()
-                if oriented:
-                    self.orig_pixbuf = oriented
-            except Exception:
-                pass
+        if is_vec:
+            svg_bytes = MediaTools.read_svg_bytes(abs_path)
+            renderer = QSvgRenderer(QByteArray(svg_bytes))
+            if not renderer.isValid():
+                raise ValueError(f"Could not parse SVG vector file: {abs_path}")
+            self._svg_renderer = renderer
 
-        if self.orig_pixbuf is not None:
-            pw = self.orig_pixbuf.get_width()
-            ph = self.orig_pixbuf.get_height()
+            w, h = MediaTools.get_svg_intrinsic_size(svg_bytes)
+            if w <= 0 or h <= 0:
+                ds = renderer.defaultSize()
+                w = ds.width() if ds.width() > 0 else 512
+                h = ds.height() if ds.height() > 0 else 512
+
+            # Clamp oversized SVG headers safely to <= 2048px while preserving aspect ratio
+            if w > 4096 or h > 4096 or (w * h) > 16_777_216:
+                ratio = min(2048.0 / float(w), 2048.0 / float(h))
+                w = max(1, int(round(w * ratio)))
+                h = max(1, int(round(h * ratio)))
+
+            self.orig_image = self._render_svg_to_image(renderer, w, h)
+        else:
+            loaded_anim = False
+            if ext in (".gif", ".webp"):
+                reader = QImageReader(abs_path)
+                supports_anim = reader.supportsAnimation()
+                frame_count = reader.imageCount()
+                del reader
+                if supports_anim and (frame_count > 1 or frame_count == 0):
+                    # Load animation into an in-memory QBuffer so Windows 11 never locks the file on disk
+                    with open(abs_path, "rb") as f:
+                        raw_anim = QByteArray(f.read())
+                    buf = QBuffer()
+                    buf.setData(raw_anim)
+                    buf.open(QIODevice.OpenModeFlag.ReadOnly)
+                    movie = QMovie()
+                    movie.setCacheMode(QMovie.CacheMode.CacheNone)
+                    movie.setDevice(buf)
+                    if movie.isValid() and movie.frameCount() != 1:
+                        movie.jumpToFrame(0)
+                        first = movie.currentImage()
+                        if not first.isNull():
+                            fw, fh = first.width(), first.height()
+                            if (
+                                fw > self.MAX_SOURCE_DIMENSION
+                                or fh > self.MAX_SOURCE_DIMENSION
+                                or (fw * fh) > self.MAX_SOURCE_PIXELS
+                            ):
+                                movie.setDevice(None)
+                                buf.close()
+                                movie.deleteLater()
+                                buf.deleteLater()
+                                raise ValueError("Animated image dimensions exceed safety limits.")
+                            self._movie_bytes = raw_anim
+                            self._movie_buffer = buf
+                            self._movie = movie
+                            self.is_animated = True
+                            self.orig_image = first
+                            movie.frameChanged.connect(self._on_movie_frame_changed)
+                            movie.start()
+                            loaded_anim = True
+                    if not loaded_anim:
+                        movie.setDevice(None)
+                        buf.close()
+                        movie.deleteLater()
+                        buf.deleteLater()
+
+            if not loaded_anim:
+                qimg = self._decode_static_raster(abs_path)
+                if qimg is None or qimg.isNull():
+                    raise ValueError(f"Unsupported or corrupted image file: {abs_path}")
+                self.orig_image = qimg
+
+        if self.orig_image is not None and not self.orig_image.isNull():
+            pw = self.orig_image.width()
+            ph = self.orig_image.height()
             if (
                 pw > self.MAX_SOURCE_DIMENSION
                 or ph > self.MAX_SOURCE_DIMENSION
                 or (pw * ph) > self.MAX_SOURCE_PIXELS
             ):
-                self.orig_pixbuf = None
+                self.orig_image = None
                 raise ValueError(f"Decoded image dimensions ({pw}x{ph}) exceed safety limits.")
 
-        self.working_pixbuf = self.orig_pixbuf
-        self.metadata = MediaTools.inspect_media(abs_path, self.orig_pixbuf, is_animated=self.is_animated)
+        self.working_image = self.orig_image
+        self.metadata = MediaTools.inspect_media(abs_path, self.orig_image, is_animated=self.is_animated)
+        if self.metadata is not None and self.orig_image is not None:
+            self.metadata.width = self.orig_image.width()
+            self.metadata.height = self.orig_image.height()
         self.fit_to_window = True
-        self._rebuild_scaled_pixbuf()
-        self.emit("media-loaded")
+        self._rebuild_scaled_image()
+        self.media_loaded.emit()
         return True
 
+    def _decode_static_raster(self, abs_path: str) -> Optional[QImage]:
+        """Decode raster image via QImageReader (with EXIF auto-orient) or Pillow fallback."""
+        ext = os.path.splitext(abs_path)[1].lower()
+        # Use Pillow first for formats Qt doesn't natively ship plugins for on Windows
+        prefer_pil = ext in (".heic", ".heif", ".avif", ".tga", ".icns", ".tif", ".tiff")
+        if not prefer_pil:
+            reader = QImageReader(abs_path)
+            reader.setAutoTransform(True)
+            reader.setAllocationLimit(512)  # MB safety guard inside Qt
+            img = reader.read()
+            if not img.isNull():
+                return img
+
+        prev_max = Image.MAX_IMAGE_PIXELS
+        try:
+            Image.MAX_IMAGE_PIXELS = self.MAX_SOURCE_PIXELS
+            with Image.open(abs_path) as im:
+                im = ImageOps.exif_transpose(im)
+                if (
+                    im.width > self.MAX_SOURCE_DIMENSION
+                    or im.height > self.MAX_SOURCE_DIMENSION
+                    or (im.width * im.height) > self.MAX_SOURCE_PIXELS
+                ):
+                    raise ValueError(f"Decoded image dimensions ({im.width}x{im.height}) exceed safety limits.")
+                return _pil_to_qimage(im)
+        finally:
+            Image.MAX_IMAGE_PIXELS = prev_max
+
     # --------------------------------------------------------------------------
-    # GStreamer Video Controls & Bus Callbacks
+    # QtMultimedia Video Controls & Signal Handlers
     # --------------------------------------------------------------------------
     def toggle_video_playback(self):
-        if not self.is_video or not self.playbin:
+        if not self.is_video or self.player is None:
             return
-        if self.video_playing:
-            self.playbin.set_state(Gst.State.PAUSED)
-            self.video_playing = False
-            self.btn_vid_play.set_image(
-                Gtk.Image.new_from_icon_name("media-playback-start-symbolic", Gtk.IconSize.BUTTON)
-            )
+        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.player.pause()
         else:
-            self.playbin.set_state(Gst.State.PLAYING)
-            self.video_playing = True
-            self.btn_vid_play.set_image(
-                Gtk.Image.new_from_icon_name("media-playback-pause-symbolic", Gtk.IconSize.BUTTON)
-            )
-            if self._video_tick_id is None:
-                self._video_tick_id = GLib.timeout_add(200, self._on_video_tick)
+            self.player.play()
 
     def stop_video(self, rewind: bool = False):
-        if self._video_tick_id is not None:
-            GLib.source_remove(self._video_tick_id)
-            self._video_tick_id = None
-        if self.playbin is not None:
+        if self.player is not None:
             if rewind and self.is_video:
-                self.playbin.set_state(Gst.State.PAUSED)
-                self.playbin.seek_simple(Gst.Format.TIME, Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT, 0)
+                self.player.pause()
+                self.player.setPosition(0)
             else:
-                self.playbin.set_state(Gst.State.NULL)
+                self.player.stop()
         self.video_playing = False
         if hasattr(self, "btn_vid_play"):
-            self.btn_vid_play.set_image(
-                Gtk.Image.new_from_icon_name("media-playback-start-symbolic", Gtk.IconSize.BUTTON)
-            )
+            self.btn_vid_play.setIcon(make_svg_icon("play"))
+        if rewind and self.is_video:
+            self.vid_slider.setValue(0)
+            dur_s = self.video_duration_ms / 1000.0
+            self.lbl_vid_time.setText(f"00:00 / {self._fmt_sec(dur_s)}")
 
     def seek_relative(self, delta_sec: float):
-        if not self.is_video or not self.playbin:
+        if not self.is_video or self.player is None:
             return
-        ok, pos_ns = self.playbin.query_position(Gst.Format.TIME)
-        if not ok:
-            return
-        target_ns = max(0, pos_ns + int(delta_sec * Gst.SECOND))
-        if self.video_duration_ns > 0:
-            target_ns = min(target_ns, self.video_duration_ns)
-        self.playbin.seek_simple(
-            Gst.Format.TIME,
-            Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT,
-            target_ns
-        )
+        pos_ms = self.player.position()
+        target_ms = max(0, pos_ms + int(round(delta_sec * 1000.0)))
+        if self.video_duration_ms > 0:
+            target_ms = min(target_ms, self.video_duration_ms)
+        self.player.setPosition(target_ms)
+
+    def cycle_playback_speed(self):
+        self._speed_index = (self._speed_index + 1) % len(self.PLAYBACK_SPEEDS)
+        rate = self.PLAYBACK_SPEEDS[self._speed_index]
+        self.btn_vid_speed.setText(f"{rate:.2g}x")
+        if self.player is not None:
+            self.player.setPlaybackRate(rate)
 
     def toggle_mute(self):
-        self.btn_mute.set_active(not self.btn_mute.get_active())
+        self.btn_mute.setChecked(not self.btn_mute.isChecked())
 
-    def _on_volume_changed(self, scale):
-        if self.playbin is not None:
-            self.playbin.set_property("volume", scale.get_value())
+    def toggle_loop(self):
+        self.chk_vid_loop.setChecked(not self.chk_vid_loop.isChecked())
 
-    def _on_mute_toggled(self, btn):
-        muted = btn.get_active()
-        icon = "audio-volume-muted-symbolic" if muted else "audio-volume-high-symbolic"
-        btn.set_image(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.BUTTON))
-        if self.playbin is not None:
-            self.playbin.set_property("mute", muted)
+    def _on_volume_changed(self, value: int):
+        if self.audio_output is not None:
+            self.audio_output.setVolume(max(0.0, min(1.0, value / 100.0)))
 
-    def _on_video_slider_changed(self, scale):
-        if self._updating_slider or not self.is_video or not self.playbin or self.video_duration_ns <= 0:
+    def _on_mute_toggled(self, muted: bool):
+        self.btn_mute.setIcon(make_svg_icon("mute" if muted else "volume"))
+        if self.audio_output is not None:
+            self.audio_output.setMuted(muted)
+
+    def _on_loop_toggled(self, active: bool):
+        self.video_loop = bool(active)
+        if self.player is not None:
+            self.player.setLoops(QMediaPlayer.Loops.Infinite if self.video_loop else 1)
+
+    def _on_slider_pressed(self):
+        self._seeking_slider = True
+
+    def _on_slider_released(self):
+        self._seeking_slider = False
+        self._seek_from_slider(self.vid_slider.value())
+
+    def _on_slider_moved(self, value: int):
+        self._seek_from_slider(value)
+
+    def _seek_from_slider(self, value: int):
+        if not self.is_video or self.player is None or self.video_duration_ms <= 0:
             return
-        pct = scale.get_value() / 100.0
-        target_ns = int(pct * self.video_duration_ns)
-        self.playbin.seek_simple(
-            Gst.Format.TIME,
-            Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT,
-            target_ns
-        )
+        target_ms = int(round((value / 1000.0) * self.video_duration_ms))
+        self.player.setPosition(target_ms)
 
-    def _on_gst_async_done(self, bus, msg):
-        if not self.is_video or not self.playbin:
+    def _on_video_duration_changed(self, duration_ms: int):
+        self.video_duration_ms = max(0, duration_ms)
+        self._refresh_video_metadata()
+        pos_s = (self.player.position() / 1000.0) if self.player else 0.0
+        self.lbl_vid_time.setText(f"{self._fmt_sec(pos_s)} / {self._fmt_sec(self.video_duration_ms / 1000.0)}")
+
+    def _on_video_position_changed(self, pos_ms: int):
+        if not self.is_video:
             return
-        ok_d, dur_ns = self.playbin.query_duration(Gst.Format.TIME)
-        if ok_d and dur_ns > 0:
-            self.video_duration_ns = dur_ns
+        dur_ms = self.video_duration_ms
+        if dur_ms > 0 and not self._seeking_slider:
+            slider_val = int(round(min(1000.0, max(0.0, (pos_ms / float(dur_ms)) * 1000.0))))
+            self.vid_slider.blockSignals(True)
+            self.vid_slider.setValue(slider_val)
+            self.vid_slider.blockSignals(False)
+        self.lbl_vid_time.setText(f"{self._fmt_sec(pos_ms / 1000.0)} / {self._fmt_sec(dur_ms / 1000.0)}")
 
-        # Inspect video stream dimensions if available
+    def _on_video_state_changed(self, state):
+        playing = state == QMediaPlayer.PlaybackState.PlayingState
+        self.video_playing = playing
+        self.btn_vid_play.setIcon(make_svg_icon("pause" if playing else "play"))
+
+    def _on_video_status_changed(self, status):
+        if status in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia):
+            self._refresh_video_metadata()
+        elif status == QMediaPlayer.MediaStatus.EndOfMedia:
+            if not self.video_loop:
+                self.stop_video(rewind=True)
+
+    def _on_video_metadata_changed(self):
+        self._refresh_video_metadata()
+
+    def _refresh_video_metadata(self):
+        if not self.is_video or not self.file_path or self.player is None:
+            return
         vw, vh = 0, 0
         try:
-            pad = self.playbin.emit("get-video-pad", 0)
-            if pad:
-                caps = pad.get_current_caps()
-                if caps and caps.get_size() > 0:
-                    st = caps.get_structure(0)
-                    ok_w, w_val = st.get_int("width")
-                    ok_h, h_val = st.get_int("height")
-                    if ok_w and ok_h:
-                        vw, vh = w_val, h_val
+            meta = self.player.metaData()
+            res = meta.value(QMediaMetaData.Key.Resolution)
+            if isinstance(res, QSize) and res.isValid():
+                vw, vh = res.width(), res.height()
         except Exception:
             pass
+        dur_sec = self.video_duration_ms / 1000.0 if self.video_duration_ms > 0 else 0.0
+        self.metadata = MediaTools.inspect_media(
+            self.file_path,
+            video_width=vw,
+            video_height=vh,
+            duration_sec=dur_sec,
+        )
+        self.media_loaded.emit()
 
-        if self.file_path:
-            self.metadata = MediaTools.inspect_media(
-                self.file_path,
-                video_width=vw,
-                video_height=vh,
-                duration_sec=(self.video_duration_ns / float(Gst.SECOND)) if self.video_duration_ns > 0 else 0.0,
-            )
-            self.emit("media-loaded")
-
-    def _on_gst_eos(self, bus, msg):
-        if self.video_loop and self.playbin:
-            self.playbin.seek_simple(
-                Gst.Format.TIME,
-                Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT,
-                0
-            )
-        else:
-            self.stop_video(rewind=True)
-
-    def _on_gst_error(self, bus, msg):
+    def _on_video_error(self, error, error_string: str):
         self.stop_video(rewind=False)
-
-    def _on_video_tick(self):
-        if not self.is_video or not self.playbin or not self.video_playing:
-            self._video_tick_id = None
-            return False
-
-        ok_d, dur_ns = self.playbin.query_duration(Gst.Format.TIME)
-        if ok_d and dur_ns > 0:
-            self.video_duration_ns = dur_ns
-
-        ok_p, pos_ns = self.playbin.query_position(Gst.Format.TIME)
-        if ok_p and self.video_duration_ns > 0:
-            pos_s = pos_ns / float(Gst.SECOND)
-            dur_s = self.video_duration_ns / float(Gst.SECOND)
-            self._updating_slider = True
-            try:
-                self.vid_scale.set_value(min(100.0, max(0.0, (pos_s / dur_s) * 100.0)))
-            finally:
-                self._updating_slider = False
-            self.lbl_vid_time.set_text(f"{self._fmt_sec(pos_s)} / {self._fmt_sec(dur_s)}")
-        return True
+        if error_string:
+            self.media_error.emit(error_string)
 
     @staticmethod
     def _fmt_sec(sec: float) -> str:
@@ -574,85 +992,77 @@ class MediaCanvas(Gtk.Box):
     # --------------------------------------------------------------------------
     # Image Animation & Transforms
     # --------------------------------------------------------------------------
-    def _schedule_next_frame(self):
-        if not self.is_animated or not self.anim_iter:
+    def _on_movie_frame_changed(self, _frame_number: int):
+        if not self.is_animated or self._movie is None:
             return
-        delay_ms = self.anim_iter.get_delay_time()
-        if delay_ms < 20:
-            delay_ms = 80
-        self._anim_timeout_id = GLib.timeout_add(delay_ms, self._advance_gif_frame)
-
-    def _advance_gif_frame(self):
-        self._anim_timeout_id = None
-        if not self.is_animated or not self.anim_iter:
-            return False
-        self.anim_iter.advance(None)
-        self.orig_pixbuf = self.anim_iter.get_pixbuf()
+        frame = self._movie.currentImage()
+        if frame.isNull():
+            return
+        self.orig_image = frame
         self._apply_transforms_to_working()
-        self._rebuild_scaled_pixbuf()
-        self.drawing_area.queue_draw()
-        self._schedule_next_frame()
-        return False
+        self._rebuild_scaled_image()
 
     def _apply_transforms_to_working(self):
-        if self.orig_pixbuf is None:
-            self.working_pixbuf = None
+        if self.orig_image is None or self.orig_image.isNull():
+            self.working_image = None
             return
-        pb = self.orig_pixbuf
-        if self.rotation_angle == 90:
-            pb = pb.rotate_simple(GdkPixbuf.PixbufRotation.CLOCKWISE)
-        elif self.rotation_angle == 180:
-            pb = pb.rotate_simple(GdkPixbuf.PixbufRotation.UPSIDEDOWN)
-        elif self.rotation_angle == 270:
-            pb = pb.rotate_simple(GdkPixbuf.PixbufRotation.COUNTERCLOCKWISE)
-
-        if self.flipped_h:
-            pb = pb.flip(True)
-        if self.flipped_v:
-            pb = pb.flip(False)
-        self.working_pixbuf = pb
+        img = self.orig_image
+        if self.rotation_angle != 0:
+            img = img.transformed(QTransform().rotate(self.rotation_angle), Qt.TransformationMode.FastTransformation)
+        if self.flipped_h or self.flipped_v:
+            # QImage.flipped(Qt.Orientation) in Qt 6.9+, fallback to mirrored for older Qt6
+            if hasattr(img, "flipped"):
+                orient = Qt.Orientation(0)
+                if self.flipped_h:
+                    orient |= Qt.Orientation.Horizontal
+                if self.flipped_v:
+                    orient |= Qt.Orientation.Vertical
+                img = img.flipped(orient)
+            else:
+                img = img.mirrored(self.flipped_h, self.flipped_v)
+        self.working_image = img
 
     def rotate_cw(self):
-        if not self.orig_pixbuf:
+        if self.orig_image is None:
             return
         self.crop_rect = None
         self.rotation_angle = (self.rotation_angle + 90) % 360
         self._apply_transforms_to_working()
-        self._rebuild_scaled_pixbuf()
-        self.emit("crop-changed")
+        self._rebuild_scaled_image()
+        self.crop_changed.emit()
 
     def rotate_ccw(self):
-        if not self.orig_pixbuf:
+        if self.orig_image is None:
             return
         self.crop_rect = None
         self.rotation_angle = (self.rotation_angle - 90) % 360
         self._apply_transforms_to_working()
-        self._rebuild_scaled_pixbuf()
-        self.emit("crop-changed")
+        self._rebuild_scaled_image()
+        self.crop_changed.emit()
 
     def flip_horizontal(self):
-        if not self.orig_pixbuf:
+        if self.orig_image is None:
             return
         self.crop_rect = None
         self.flipped_h = not self.flipped_h
         self._apply_transforms_to_working()
-        self._rebuild_scaled_pixbuf()
-        self.emit("crop-changed")
+        self._rebuild_scaled_image()
+        self.crop_changed.emit()
 
     def flip_vertical(self):
-        if not self.orig_pixbuf:
+        if self.orig_image is None:
             return
         self.crop_rect = None
         self.flipped_v = not self.flipped_v
         self._apply_transforms_to_working()
-        self._rebuild_scaled_pixbuf()
-        self.emit("crop-changed")
+        self._rebuild_scaled_image()
+        self.crop_changed.emit()
 
     # --------------------------------------------------------------------------
-    # Image Cropping Engine
+    # Image Cropping Engine (Neon Overlay + Multi-Step Undo)
     # --------------------------------------------------------------------------
     def set_crop_mode(self, enabled: bool):
-        if self.is_video or self.working_pixbuf is None:
+        if self.is_video or self.working_image is None:
             self.crop_mode = False
             self.crop_rect = None
             self._crop_selecting = False
@@ -662,44 +1072,38 @@ class MediaCanvas(Gtk.Box):
                 self.crop_rect = None
                 self._crop_selecting = False
         self._update_cursor()
-        self.drawing_area.queue_draw()
-        self.emit("crop-changed")
+        self.drawing_area.update()
+        self.crop_changed.emit()
 
     def _update_cursor(self):
-        win = self.drawing_area.get_window()
-        if not win:
-            return
-        try:
-            display = win.get_display()
-            if self.crop_mode and not self.is_video and self.working_pixbuf is not None:
-                cursor = Gdk.Cursor.new_from_name(display, "crosshair")
-            else:
-                cursor = None
-            win.set_cursor(cursor)
-        except Exception:
-            pass
+        if self.crop_mode and not self.is_video and self.working_image is not None:
+            self.drawing_area.setCursor(QCursor(Qt.CursorShape.CrossCursor))
+        elif self._dragging:
+            self.drawing_area.setCursor(QCursor(Qt.CursorShape.ClosedHandCursor))
+        else:
+            self.drawing_area.unsetCursor()
 
-    def set_crop_selection(self, x: int, y: int, width: int, height: int):
-        """Set or clamp a crop selection rectangle in working_pixbuf pixel coordinates."""
-        if self.is_video or self.working_pixbuf is None:
+    def set_crop_selection(self, x: int, y: int, width: int, height: int) -> Tuple[int, int, int, int]:
+        """Set or clamp a crop selection rectangle in working_image pixel coordinates."""
+        if self.is_video or self.working_image is None:
             raise ValueError("Cannot set crop selection without a loaded image.")
-        src_w = self.working_pixbuf.get_width()
-        src_h = self.working_pixbuf.get_height()
+        src_w = self.working_image.width()
+        src_h = self.working_image.height()
         cx = max(0, min(int(x), src_w - 1))
         cy = max(0, min(int(y), src_h - 1))
         cw = max(1, min(int(width), src_w - cx))
         ch = max(1, min(int(height), src_h - cy))
         self.crop_rect = (cx, cy, cw, ch)
-        self.drawing_area.queue_draw()
-        self.emit("crop-changed")
+        self.drawing_area.update()
+        self.crop_changed.emit()
         return self.crop_rect
 
     def crop_to_rect(self, x: int, y: int, width: int, height: int) -> bool:
         """Crop the current working image to (x, y, width, height) in image pixel coordinates."""
-        if self.is_video or self.working_pixbuf is None:
+        if self.is_video or self.working_image is None:
             return False
-        src_w = self.working_pixbuf.get_width()
-        src_h = self.working_pixbuf.get_height()
+        src_w = self.working_image.width()
+        src_h = self.working_image.height()
         ix = int(x)
         iy = int(y)
         iw = int(width)
@@ -713,9 +1117,9 @@ class MediaCanvas(Gtk.Box):
         if cw <= 0 or ch <= 0:
             raise ValueError("Empty crop region.")
 
-        # Save state for undo
+        # Save undo snapshot (up to 10 steps)
         self._crop_undo_stack.append(
-            (self.orig_pixbuf, self.rotation_angle, self.flipped_h, self.flipped_v)
+            (self.orig_image, self.rotation_angle, self.flipped_h, self.flipped_v, self._is_cropped)
         )
         if len(self._crop_undo_stack) > 10:
             self._crop_undo_stack.pop(0)
@@ -723,14 +1127,14 @@ class MediaCanvas(Gtk.Box):
         if self.is_animated:
             self.stop_animation()
 
-        sub = self.working_pixbuf.new_subpixbuf(ix, iy, cw, ch)
-        cropped = sub.copy() if sub is not None else None
-        if cropped is None:
+        cropped = self.working_image.copy(ix, iy, cw, ch)
+        if cropped.isNull():
             self._crop_undo_stack.pop()
             raise RuntimeError("Failed to allocate cropped image buffer.")
 
-        self.orig_pixbuf = cropped
-        self.working_pixbuf = cropped
+        self.orig_image = cropped
+        self.working_image = cropped
+        self._is_cropped = True
         self.rotation_angle = 0
         self.flipped_h = False
         self.flipped_v = False
@@ -738,18 +1142,18 @@ class MediaCanvas(Gtk.Box):
         self.crop_mode = False
         self._crop_selecting = False
         if self.metadata is not None:
-            self.metadata.width = cropped.get_width()
-            self.metadata.height = cropped.get_height()
+            self.metadata.width = cropped.width()
+            self.metadata.height = cropped.height()
             self.metadata.is_animated = False
         self._update_cursor()
-        self._rebuild_scaled_pixbuf()
-        self.emit("media-loaded")
-        self.emit("crop-changed")
+        self._rebuild_scaled_image()
+        self.media_loaded.emit()
+        self.crop_changed.emit()
         return True
 
     def apply_crop(self) -> bool:
         """Apply the currently active crop_rect selection."""
-        if not self.crop_rect or self.working_pixbuf is None or self.is_video:
+        if not self.crop_rect or self.working_image is None or self.is_video:
             return False
         x, y, w, h = self.crop_rect
         return self.crop_to_rect(x, y, w, h)
@@ -761,8 +1165,8 @@ class MediaCanvas(Gtk.Box):
         if self.crop_mode:
             self.crop_mode = False
             self._update_cursor()
-        self.drawing_area.queue_draw()
-        self.emit("crop-changed")
+        self.drawing_area.update()
+        self.crop_changed.emit()
 
     def can_undo_crop(self) -> bool:
         return len(self._crop_undo_stack) > 0
@@ -771,46 +1175,54 @@ class MediaCanvas(Gtk.Box):
         """Restore the image state prior to the most recent crop operation."""
         if not self._crop_undo_stack:
             return False
-        orig_pb, rot, fh, fv = self._crop_undo_stack.pop()
-        self.orig_pixbuf = orig_pb
+        orig_img, rot, fh, fv, was_cropped = self._crop_undo_stack.pop()
+        self.orig_image = orig_img
         self.rotation_angle = rot
         self.flipped_h = fh
         self.flipped_v = fv
+        self._is_cropped = was_cropped
         self.crop_rect = None
         self.crop_mode = False
         self._crop_selecting = False
         self._apply_transforms_to_working()
-        if self.metadata is not None and self.working_pixbuf is not None:
-            self.metadata.width = self.working_pixbuf.get_width()
-            self.metadata.height = self.working_pixbuf.get_height()
+        if self.metadata is not None and self.working_image is not None:
+            self.metadata.width = self.working_image.width()
+            self.metadata.height = self.working_image.height()
         self._update_cursor()
-        self._rebuild_scaled_pixbuf()
-        self.emit("media-loaded")
-        self.emit("crop-changed")
+        self._rebuild_scaled_image()
+        self.media_loaded.emit()
+        self.crop_changed.emit()
         return True
 
-    def save_image(self, target_path: str = None) -> bool:
-        if not self.working_pixbuf:
+    # --------------------------------------------------------------------------
+    # Atomic Hardened Image Saving
+    # --------------------------------------------------------------------------
+    def save_image(self, target_path: Optional[str] = None) -> bool:
+        if self.working_image is None or self.working_image.isNull():
             return False
         raw_target = target_path if target_path is not None else self.file_path
         if not raw_target or not isinstance(raw_target, str) or "\x00" in raw_target:
             raise ValueError("Invalid target file path for saving image.")
+        if is_windows_device_or_pipe_path(raw_target):
+            raise ValueError(f"Refusing to save image to Windows device or named pipe: {raw_target}")
+
         out_path = os.path.abspath(raw_target)
         if os.path.isdir(out_path):
             raise IsADirectoryError(f"Cannot save image over directory: {out_path}")
 
         ext = os.path.splitext(out_path)[1].lower().lstrip(".")
         fmt_map = {
-            "jpg": "jpeg",
-            "jpeg": "jpeg",
-            "png": "png",
-            "bmp": "bmp",
-            "ico": "ico",
-            "tif": "tiff",
-            "tiff": "tiff",
+            "jpg": "JPEG",
+            "jpeg": "JPEG",
+            "png": "PNG",
+            "bmp": "BMP",
+            "ico": "ICO",
+            "tif": "TIFF",
+            "tiff": "TIFF",
+            "webp": "WEBP",
         }
-        save_fmt = fmt_map.get(ext, "png")
-        if save_fmt == "png" and not out_path.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".ico", ".tif", ".tiff")):
+        save_fmt = fmt_map.get(ext, "PNG")
+        if save_fmt == "PNG" and ext not in fmt_map:
             out_path += ".png"
 
         if os.path.exists(out_path):
@@ -831,11 +1243,27 @@ class MediaCanvas(Gtk.Box):
         )
         os.close(fd)
         try:
-            self.working_pixbuf.savev(tmp_path, save_fmt, [], [])
+            saved_ok = False
+            if save_fmt in ("PNG", "BMP"):
+                saved_ok = self.working_image.save(tmp_path, save_fmt)
+            elif save_fmt == "JPEG":
+                rgb_img = self.working_image.convertToFormat(QImage.Format.Format_RGB888)
+                saved_ok = rgb_img.save(tmp_path, "JPEG", 95)
+
+            if not saved_ok:
+                pil_img = _qimage_to_pil(self.working_image)
+                if save_fmt == "JPEG" and pil_img.mode != "RGB":
+                    pil_img = pil_img.convert("RGB")
+                pil_img.save(tmp_path, format=save_fmt)
+
             if existing_mode is not None:
-                os.chmod(tmp_path, existing_mode)
-            else:
+                try:
+                    os.chmod(tmp_path, existing_mode)
+                except OSError:
+                    pass
+            elif os.name != "nt":
                 os.chmod(tmp_path, 0o644)
+
             os.replace(tmp_path, out_path)
         except Exception:
             try:
@@ -847,20 +1275,20 @@ class MediaCanvas(Gtk.Box):
         return True
 
     # --------------------------------------------------------------------------
-    # Zoom & Fit Scaling Engine
+    # Zoom & Fit Scaling Engine (Retina 10% – 800%)
     # --------------------------------------------------------------------------
     def get_scale_factor(self) -> float:
         if self.is_video:
             return 1.0 if self.fit_to_window else self.ZOOM_STEPS[self.zoom_index]
-        if self.working_pixbuf is None:
+        if self.working_image is None or self.working_image.isNull():
             return 1.0
         if self.fit_to_window:
-            alloc = self.scrolled_image.get_allocation()
-            avail_w = max(64, alloc.width - 24)
-            avail_h = max(64, alloc.height - 24)
-            img_w = max(1, self.working_pixbuf.get_width())
-            img_h = max(1, self.working_pixbuf.get_height())
-            scale = min(1.0, avail_w / img_w, avail_h / img_h)
+            vp = self.scrolled_image.viewport().size()
+            avail_w = max(64, vp.width() - 24)
+            avail_h = max(64, vp.height() - 24)
+            img_w = max(1, self.working_image.width())
+            img_h = max(1, self.working_image.height())
+            scale = min(1.0, avail_w / float(img_w), avail_h / float(img_h))
             return max(0.05, scale)
         return self.ZOOM_STEPS[self.zoom_index]
 
@@ -883,7 +1311,7 @@ class MediaCanvas(Gtk.Box):
             self.fit_to_window = False
         if self.zoom_index < len(self.ZOOM_STEPS) - 1:
             self.zoom_index += 1
-        self._rebuild_scaled_pixbuf()
+        self._rebuild_scaled_image()
 
     def zoom_out(self):
         if self.fit_to_window:
@@ -891,47 +1319,18 @@ class MediaCanvas(Gtk.Box):
             self.fit_to_window = False
         if self.zoom_index > 0:
             self.zoom_index -= 1
-        self._rebuild_scaled_pixbuf()
+        self._rebuild_scaled_image()
 
     def zoom_actual_size(self):
         self.fit_to_window = False
         self.zoom_index = self.DEFAULT_ZOOM_INDEX
-        self._rebuild_scaled_pixbuf()
+        self._rebuild_scaled_image()
 
     def set_fit_to_window(self, fit: bool = True):
         self.fit_to_window = bool(fit)
-        self._rebuild_scaled_pixbuf()
+        self._rebuild_scaled_image()
 
-    def _on_size_allocate(self, widget, allocation):
-        if self.fit_to_window and self.working_pixbuf is not None:
-            self._rebuild_scaled_pixbuf()
-
-    def _rebuild_scaled_pixbuf(self):
-        if self.is_video:
-            if self.video_widget is not None:
-                if self.fit_to_window:
-                    self.video_widget.set_size_request(-1, -1)
-                else:
-                    scale = self.ZOOM_STEPS[self.zoom_index]
-                    vw = (self.metadata.width if self.metadata and self.metadata.width > 0 else 1280)
-                    vh = (self.metadata.height if self.metadata and self.metadata.height > 0 else 720)
-                    self.video_widget.set_size_request(int(vw * scale), int(vh * scale))
-            self.emit("zoom-changed", self.get_zoom_percent())
-            return
-
-        if self.working_pixbuf is None:
-            self.scaled_pixbuf = None
-            self.drawing_area.set_size_request(400, 300)
-            self.drawing_area.queue_draw()
-            return
-
-        scale = self.get_scale_factor()
-        src_w = self.working_pixbuf.get_width()
-        src_h = self.working_pixbuf.get_height()
-        target_w = max(1, int(round(src_w * scale)))
-        target_h = max(1, int(round(src_h * scale)))
-
-        # Clamp scaled dimensions proportionally to prevent OOM / X11 window limits at high zoom
+    def _clamp_scaled_dimensions(self, target_w: int, target_h: int) -> Tuple[int, int]:
         if target_w > self.MAX_SCALED_DIMENSION or target_h > self.MAX_SCALED_DIMENSION:
             dim_ratio = min(
                 self.MAX_SCALED_DIMENSION / float(target_w),
@@ -943,264 +1342,132 @@ class MediaCanvas(Gtk.Box):
             px_ratio = math.sqrt(self.MAX_SCALED_PIXELS / float(target_w * target_h))
             target_w = max(1, int(target_w * px_ratio))
             target_h = max(1, int(target_h * px_ratio))
+        return target_w, target_h
 
-        if (
-            self.file_path
-            and MediaTools.is_vector_file(self.file_path)
+    def _rebuild_scaled_image(self):
+        if self.is_video:
+            if self.video_widget is not None:
+                if self.fit_to_window:
+                    self.video_scrolled.setWidgetResizable(True)
+                    self.video_widget.setMinimumSize(0, 0)
+                    self.video_widget.setMaximumSize(16777215, 16777215)
+                else:
+                    scale = self.ZOOM_STEPS[self.zoom_index]
+                    vw = self.metadata.width if (self.metadata and self.metadata.width > 0) else 1280
+                    vh = self.metadata.height if (self.metadata and self.metadata.height > 0) else 720
+                    sw, sh = self._clamp_scaled_dimensions(
+                        max(64, int(round(vw * scale))),
+                        max(64, int(round(vh * scale))),
+                    )
+                    self.video_scrolled.setWidgetResizable(False)
+                    self.video_widget.setFixedSize(sw, sh)
+            self.zoom_changed.emit(self.get_zoom_percent())
+            return
+
+        if self.working_image is None or self.working_image.isNull():
+            self.scaled_image = None
+            self._display_pixmap = None
+            vp = self.scrolled_image.viewport().size()
+            self.drawing_area.resize(max(400, vp.width()), max(300, vp.height()))
+            self.drawing_area.update()
+            return
+
+        scale = self.get_scale_factor()
+        src_w = self.working_image.width()
+        src_h = self.working_image.height()
+        target_w = max(1, int(round(src_w * scale)))
+        target_h = max(1, int(round(src_h * scale)))
+        target_w, target_h = self._clamp_scaled_dimensions(target_w, target_h)
+
+        can_rerender_svg = (
+            self._svg_renderer is not None
+            and not self._is_cropped
             and self.rotation_angle == 0
             and not self.flipped_h
             and not self.flipped_v
             and abs(scale - 1.0) > 0.01
-        ):
-            try:
-                self.scaled_pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(
-                    self.file_path, target_w, target_h, True
-                )
-            except Exception:
-                self.scaled_pixbuf = self.working_pixbuf.scale_simple(
-                    target_w, target_h, GdkPixbuf.InterpType.BILINEAR
-                )
+        )
+
+        if can_rerender_svg:
+            self.scaled_image = self._render_svg_to_image(self._svg_renderer, target_w, target_h)
         elif abs(scale - 1.0) < 0.005:
-            self.scaled_pixbuf = self.working_pixbuf
+            self.scaled_image = self.working_image
         else:
-            interp = GdkPixbuf.InterpType.NEAREST if scale >= 3.0 else GdkPixbuf.InterpType.BILINEAR
-            self.scaled_pixbuf = self.working_pixbuf.scale_simple(target_w, target_h, interp)
+            mode = (
+                Qt.TransformationMode.FastTransformation
+                if scale >= 3.0
+                else Qt.TransformationMode.SmoothTransformation
+            )
+            self.scaled_image = self.working_image.scaled(
+                target_w,
+                target_h,
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+                mode,
+            )
 
-        self.drawing_area.set_size_request(target_w + 32, target_h + 32)
-        self.drawing_area.queue_draw()
-        self.emit("zoom-changed", self.get_zoom_percent())
+        # Build crisp HiDPI QPixmap for Retina displays on Windows 11
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        if can_rerender_svg and dpr > 1.01:
+            phys_w, phys_h = self._clamp_scaled_dimensions(
+                int(round(target_w * dpr)), int(round(target_h * dpr))
+            )
+            hi_img = self._render_svg_to_image(self._svg_renderer, phys_w, phys_h)
+            pm = QPixmap.fromImage(hi_img)
+            self._display_pixmap = pm
+        else:
+            self._display_pixmap = QPixmap.fromImage(self.scaled_image)
+
+        vp = self.scrolled_image.viewport().size()
+        surf_w = max(vp.width(), target_w + 32)
+        surf_h = max(vp.height(), target_h + 32)
+        self.drawing_area.resize(surf_w, surf_h)
+        self.drawing_area.update()
+        self.zoom_changed.emit(self.get_zoom_percent())
 
     # --------------------------------------------------------------------------
-    # Cairo Rendering & Translucent Yoga-Pad Watermark
+    # Events: Resize, Ctrl + Mouse Wheel Smooth Zoom, Panning, & Cropping
     # --------------------------------------------------------------------------
-    def _on_draw(self, widget, cr):
-        alloc = widget.get_allocation()
-        w = alloc.width
-        h = alloc.height
-
-        # Deep dark slate background (#0a0e1a)
-        cr.set_source_rgb(0.039, 0.055, 0.102)
-        cr.paint()
-
-        # Render the translucent ImagiPanel watermark in the background
-        wm = self._get_watermark_pixbuf()
-        if wm is not None and w >= 120 and h >= 120:
-            wm_w = wm.get_width()
-            wm_h = wm.get_height()
-            wx = max(20, (w - wm_w) * 0.55) if self.scaled_pixbuf is not None else (w - wm_w) / 2.0
-            wy = max(20, (h - wm_h) * 0.58) if self.scaled_pixbuf is not None else (h - wm_h) / 2.0
-            cr.save()
-            cr.set_operator(cairo.OPERATOR_OVER)
-            Gdk.cairo_set_source_pixbuf(cr, wm, wx, wy)
-            cr.paint_with_alpha(0.28 if self.scaled_pixbuf is not None else 0.45)
-            cr.restore()
-
-        if self.scaled_pixbuf is None:
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.Resize and obj is self.scrolled_image.viewport():
+            if not self.is_video:
+                if self.working_image is not None and self.fit_to_window:
+                    self._rebuild_scaled_image()
+                elif self.working_image is not None and self.scaled_image is not None:
+                    vp = self.scrolled_image.viewport().size()
+                    self.drawing_area.resize(
+                        max(vp.width(), self.scaled_image.width() + 32),
+                        max(vp.height(), self.scaled_image.height() + 32),
+                    )
+                else:
+                    vp = self.scrolled_image.viewport().size()
+                    self.drawing_area.resize(max(400, vp.width()), max(300, vp.height()))
             return False
 
-        img_w = self.scaled_pixbuf.get_width()
-        img_h = self.scaled_pixbuf.get_height()
-        ix = max(16.0, (w - img_w) / 2.0)
-        iy = max(16.0, (h - img_h) / 2.0)
-
-        if self.show_checkerboard and self.scaled_pixbuf.get_has_alpha():
-            self._draw_checkerboard(cr, ix, iy, img_w, img_h)
-
-        cr.save()
-        cr.set_source_rgba(0.0, 0.94, 1.0, 0.28)
-        cr.set_line_width(1.0)
-        cr.rectangle(ix - 0.5, iy - 0.5, img_w + 1.0, img_h + 1.0)
-        cr.stroke()
-        cr.restore()
-
-        cr.save()
-        Gdk.cairo_set_source_pixbuf(cr, self.scaled_pixbuf, ix, iy)
-        cr.paint()
-        cr.restore()
-
-        if self.crop_mode or self.crop_rect is not None:
-            self._draw_crop_overlay(cr, ix, iy, img_w, img_h)
-
-        return False
-
-    def _draw_crop_overlay(self, cr, ix: float, iy: float, img_w: float, img_h: float):
-        if self.working_pixbuf is None:
-            return
-        src_w = max(1, self.working_pixbuf.get_width())
-        src_h = max(1, self.working_pixbuf.get_height())
-        scale_x = img_w / float(src_w)
-        scale_y = img_h / float(src_h)
-
-        if self.crop_rect is None:
-            # Subtle dashed cyan frame indicating crop mode is armed
-            cr.save()
-            cr.set_source_rgba(0.0, 0.941, 1.0, 0.75)
-            cr.set_line_width(1.5)
-            cr.set_dash([6.0, 4.0])
-            cr.rectangle(ix + 0.5, iy + 0.5, img_w - 1.0, img_h - 1.0)
-            cr.stroke()
-            cr.restore()
-            return
-
-        cx, cy, cw, ch = self.crop_rect
-        sx = ix + cx * scale_x
-        sy = iy + cy * scale_y
-        sw = max(1.0, cw * scale_x)
-        sh = max(1.0, ch * scale_y)
-
-        # 1. Dimmed mask outside the selected crop box
-        cr.save()
-        cr.set_source_rgba(0.039, 0.055, 0.102, 0.65)
-        # Top band
-        if sy > iy:
-            cr.rectangle(ix, iy, img_w, sy - iy)
-        # Bottom band
-        if sy + sh < iy + img_h:
-            cr.rectangle(ix, sy + sh, img_w, (iy + img_h) - (sy + sh))
-        # Left band
-        if sx > ix:
-            cr.rectangle(ix, sy, sx - ix, sh)
-        # Right band
-        if sx + sw < ix + img_w:
-            cr.rectangle(sx + sw, sy, (ix + img_w) - (sx + sw), sh)
-        cr.fill()
-        cr.restore()
-
-        # 2. Rule-of-thirds guide lines inside crop selection
-        if sw >= 36 and sh >= 36:
-            cr.save()
-            cr.set_source_rgba(0.0, 0.941, 1.0, 0.28)
-            cr.set_line_width(1.0)
-            cr.set_dash([3.0, 3.0])
-            for step in (1.0 / 3.0, 2.0 / 3.0):
-                vx = sx + sw * step
-                vy = sy + sh * step
-                cr.move_to(vx, sy)
-                cr.line_to(vx, sy + sh)
-                cr.move_to(sx, vy)
-                cr.line_to(sx + sw, vy)
-            cr.stroke()
-            cr.restore()
-
-        # 3. Neon cyan crop rectangle border
-        cr.save()
-        cr.set_source_rgba(0.0, 0.941, 1.0, 0.95)
-        cr.set_line_width(1.8)
-        cr.rectangle(sx, sy, sw, sh)
-        cr.stroke()
-
-        # 4. Corner L-handles
-        handle_len = min(14.0, max(6.0, min(sw, sh) * 0.25))
-        cr.set_line_width(3.0)
-        corners = [
-            (sx, sy + handle_len, sx, sy, sx + handle_len, sy),
-            (sx + sw - handle_len, sy, sx + sw, sy, sx + sw, sy + handle_len),
-            (sx, sy + sh - handle_len, sx, sy + sh, sx + handle_len, sy + sh),
-            (sx + sw - handle_len, sy + sh, sx + sw, sy + sh, sx + sw, sy + sh - handle_len),
-        ]
-        for x1, y1, x2, y2, x3, y3 in corners:
-            cr.move_to(x1, y1)
-            cr.line_to(x2, y2)
-            cr.line_to(x3, y3)
-        cr.stroke()
-
-        # 5. Live pixel dimension badge
-        label = f"{cw} × {ch} px"
-        cr.select_font_face("Monospace", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-        cr.set_font_size(11.0)
-        ext = cr.text_extents(label)
-        bw = ext.width + 12.0
-        bh = 20.0
-        bx = max(ix, min(sx, ix + img_w - bw))
-        by = sy - bh - 4.0 if (sy - bh - 4.0) >= 4.0 else sy + 4.0
-
-        cr.set_source_rgba(0.043, 0.059, 0.098, 0.92)
-        cr.rectangle(bx, by, bw, bh)
-        cr.fill_preserve()
-        cr.set_source_rgba(0.0, 0.941, 1.0, 0.85)
-        cr.set_line_width(1.0)
-        cr.stroke()
-
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.98)
-        cr.move_to(bx + 6.0, by + bh / 2.0 - ext.height / 2.0 - ext.y_bearing)
-        cr.show_text(label)
-        cr.restore()
-
-    @staticmethod
-    def _draw_checkerboard(cr, x, y, width, height):
-        tile = 12
-        cr.save()
-        cr.rectangle(x, y, width, height)
-        cr.clip()
-        cr.set_source_rgb(0.08, 0.11, 0.18)
-        cr.paint()
-        cr.set_source_rgb(0.13, 0.18, 0.28)
-        cx1, cy1, cx2, cy2 = cr.clip_extents()
-        start_c = max(0, int((cx1 - x) // tile))
-        end_c = min(int(width // tile) + 2, int((cx2 - x) // tile) + 2)
-        start_r = max(0, int((cy1 - y) // tile))
-        end_r = min(int(height // tile) + 2, int((cy2 - y) // tile) + 2)
-        for r in range(start_r, end_r):
-            first_c = start_c + ((r % 2) - (start_c % 2)) % 2
-            for c in range(first_c, end_c, 2):
-                cr.rectangle(x + c * tile, y + r * tile, tile, tile)
-        cr.fill()
-        cr.restore()
-
-    # --------------------------------------------------------------------------
-    # Mouse Wheel Zoom & Drag Panning
-    # --------------------------------------------------------------------------
-    def _on_scroll_event(self, widget, event):
-        state = getattr(event, "state", 0)
-        if not state and hasattr(event, "get_state"):
-            ok, st = event.get_state()
-            if ok:
-                state = st
-        if state & Gdk.ModifierType.CONTROL_MASK:
-            ev_time = getattr(event, "time", 0)
-            direction = getattr(event, "direction", None)
-            if direction is None and hasattr(event, "get_scroll_direction"):
-                ok_d, d = event.get_scroll_direction()
-                if ok_d:
-                    direction = d
-
-            if direction == Gdk.ScrollDirection.UP:
-                if not ev_time or ev_time != self._last_scroll_zoom_time:
-                    self._last_scroll_zoom_time = ev_time
-                    self.zoom_in()
-                return True
-            elif direction == Gdk.ScrollDirection.DOWN:
-                if not ev_time or ev_time != self._last_scroll_zoom_time:
-                    self._last_scroll_zoom_time = ev_time
-                    self.zoom_out()
-                return True
-            elif direction == Gdk.ScrollDirection.SMOOTH:
-                res = event.get_scroll_deltas() if hasattr(event, "get_scroll_deltas") else ()
-                dy = res[-1] if res else getattr(event, "delta_y", 0.0)
-                if dy < -0.01:
-                    if not ev_time or ev_time != self._last_scroll_zoom_time:
-                        self._last_scroll_zoom_time = ev_time
+        if event.type() == QEvent.Type.Wheel:
+            if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                dy = event.angleDelta().y()
+                if dy == 0:
+                    dy = event.pixelDelta().y() * 2
+                if dy != 0:
+                    self._wheel_angle_accum += dy
+                    if self._wheel_angle_accum >= 60:
+                        self._wheel_angle_accum = 0
                         self.zoom_in()
-                    return True
-                elif dy > 0.01:
-                    if not ev_time or ev_time != self._last_scroll_zoom_time:
-                        self._last_scroll_zoom_time = ev_time
+                    elif self._wheel_angle_accum <= -60:
+                        self._wheel_angle_accum = 0
                         self.zoom_out()
-                    return True
+                event.accept()
                 return True
-        return False
+        return super().eventFilter(obj, event)
 
-    def _widget_to_image_coords(self, wx: float, wy: float, clamp: bool = True):
-        """Convert DrawingArea widget coordinates (wx, wy) to working_pixbuf pixel coordinates."""
-        if self.scaled_pixbuf is None or self.working_pixbuf is None:
+    def _widget_to_image_coords(self, wx: float, wy: float, clamp: bool = True) -> Tuple[int, int]:
+        if self.scaled_image is None or self.working_image is None:
             return 0, 0
-        alloc = self.drawing_area.get_allocation()
-        img_w = max(1, self.scaled_pixbuf.get_width())
-        img_h = max(1, self.scaled_pixbuf.get_height())
-        src_w = max(1, self.working_pixbuf.get_width())
-        src_h = max(1, self.working_pixbuf.get_height())
-        ix = max(16.0, (alloc.width - img_w) / 2.0)
-        iy = max(16.0, (alloc.height - img_h) / 2.0)
+        ix, iy, img_w, img_h = self.drawing_area._image_draw_rect()
+        img_w = max(1.0, img_w)
+        img_h = max(1.0, img_h)
+        src_w = max(1, self.working_image.width())
+        src_h = max(1, self.working_image.height())
         scale_x = img_w / float(src_w)
         scale_y = img_h / float(src_h)
         px = int(round((wx - ix) / scale_x))
@@ -1210,52 +1477,55 @@ class MediaCanvas(Gtk.Box):
             py = max(0, min(src_h, py))
         return px, py
 
-    def _on_button_press(self, widget, event):
-        if self.scaled_pixbuf is None or self.working_pixbuf is None:
-            return False
+    def _handle_mouse_double_click(self, event):
+        if self.scaled_image is None or self.working_image is None:
+            return
+        if self.crop_mode and event.button() == Qt.MouseButton.LeftButton and self.crop_rect is not None:
+            pos = event.position()
+            px, py = self._widget_to_image_coords(pos.x(), pos.y(), clamp=False)
+            cx, cy, cw, ch = self.crop_rect
+            if cx <= px <= cx + cw and cy <= py <= cy + ch:
+                self.apply_crop()
 
-        if self.crop_mode and event.button == 1:
-            # Double-click inside an existing crop rectangle applies the crop immediately
-            if event.type == Gdk.EventType._2BUTTON_PRESS and self.crop_rect is not None:
-                px, py = self._widget_to_image_coords(event.x, event.y, clamp=False)
-                cx, cy, cw, ch = self.crop_rect
-                if cx <= px <= cx + cw and cy <= py <= cy + ch:
-                    self.apply_crop()
-                    return True
+    def _handle_mouse_press(self, event):
+        if self.scaled_image is None or self.working_image is None:
+            return
+        btn = event.button()
+        pos = event.position()
 
-            if event.type == Gdk.EventType.BUTTON_PRESS:
-                sx, sy = self._widget_to_image_coords(event.x, event.y, clamp=True)
-                self._crop_selecting = True
-                self._crop_start_px = (sx, sy)
-                self.crop_rect = None
-                self.drawing_area.queue_draw()
-                self.emit("crop-changed")
-                return True
+        if self.crop_mode and btn == Qt.MouseButton.LeftButton:
+            sx, sy = self._widget_to_image_coords(pos.x(), pos.y(), clamp=True)
+            self._crop_selecting = True
+            self._crop_start_px = (sx, sy)
+            self.crop_rect = None
+            self.drawing_area.update()
+            self.crop_changed.emit()
+            return
 
-        if self.crop_mode and event.button == 3:
-            # Right-click clears current selection or exits crop mode
+        if self.crop_mode and btn == Qt.MouseButton.RightButton:
             if self.crop_rect is not None:
                 self.crop_rect = None
                 self._crop_selecting = False
-                self.drawing_area.queue_draw()
-                self.emit("crop-changed")
+                self.drawing_area.update()
+                self.crop_changed.emit()
             else:
                 self.cancel_crop()
-            return True
+            return
 
-        if event.button in (1, 2):
+        if btn in (Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton):
             self._dragging = True
-            self._drag_start_x = event.x_root
-            self._drag_start_y = event.y_root
-            self._hadj_start = self.scrolled_image.get_hadjustment().get_value()
-            self._vadj_start = self.scrolled_image.get_vadjustment().get_value()
-            return True
-        return False
+            self._drag_start_global = event.globalPosition().toPoint()
+            self._hval_start = self.scrolled_image.horizontalScrollBar().value()
+            self._vval_start = self.scrolled_image.verticalScrollBar().value()
+            self._update_cursor()
 
-    def _on_button_release(self, widget, event):
-        if self._crop_selecting and event.button == 1:
+    def _handle_mouse_release(self, event):
+        btn = event.button()
+        pos = event.position()
+
+        if self._crop_selecting and btn == Qt.MouseButton.LeftButton:
             self._crop_selecting = False
-            ex, ey = self._widget_to_image_coords(event.x, event.y, clamp=True)
+            ex, ey = self._widget_to_image_coords(pos.x(), pos.y(), clamp=True)
             sx, sy = self._crop_start_px
             x0, x1 = min(sx, ex), max(sx, ex)
             y0, y1 = min(sy, ey), max(sy, ey)
@@ -1263,36 +1533,37 @@ class MediaCanvas(Gtk.Box):
                 self.set_crop_selection(x0, y0, x1 - x0, y1 - y0)
             else:
                 self.crop_rect = None
-                self.drawing_area.queue_draw()
-                self.emit("crop-changed")
-            return True
+                self.drawing_area.update()
+                self.crop_changed.emit()
+            return
 
-        if event.button in (1, 2):
+        if btn in (Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton):
             self._dragging = False
-            return True
-        return False
+            self._update_cursor()
 
-    def _on_motion_notify(self, widget, event):
-        if self._crop_selecting and self.working_pixbuf is not None:
-            ex, ey = self._widget_to_image_coords(event.x, event.y, clamp=True)
+    def _handle_mouse_move(self, event):
+        pos = event.position()
+
+        if self._crop_selecting and self.working_image is not None:
+            ex, ey = self._widget_to_image_coords(pos.x(), pos.y(), clamp=True)
             sx, sy = self._crop_start_px
             x0, x1 = min(sx, ex), max(sx, ex)
             y0, y1 = min(sy, ey), max(sy, ey)
             if (x1 - x0) >= 1 and (y1 - y0) >= 1:
                 self.set_crop_selection(x0, y0, x1 - x0, y1 - y0)
-            return True
+            return
 
         if self._dragging:
-            dx = event.x_root - self._drag_start_x
-            dy = event.y_root - self._drag_start_y
-            hadj = self.scrolled_image.get_hadjustment()
-            vadj = self.scrolled_image.get_vadjustment()
-            hadj.set_value(max(hadj.get_lower(), min(self._hadj_start - dx, hadj.get_upper() - hadj.get_page_size())))
-            vadj.set_value(max(vadj.get_lower(), min(self._vadj_start - dy, vadj.get_upper() - vadj.get_page_size())))
-            return True
+            cur = event.globalPosition().toPoint()
+            dx = cur.x() - self._drag_start_global.x()
+            dy = cur.y() - self._drag_start_global.y()
+            hbar = self.scrolled_image.horizontalScrollBar()
+            vbar = self.scrolled_image.verticalScrollBar()
+            hbar.setValue(max(hbar.minimum(), min(self._hval_start - dx, hbar.maximum())))
+            vbar.setValue(max(vbar.minimum(), min(self._vval_start - dy, vbar.maximum())))
+            return
 
-        if self.scaled_pixbuf is not None and self.working_pixbuf is not None:
-            px, py = self._widget_to_image_coords(event.x, event.y, clamp=False)
-            if 0 <= px < self.working_pixbuf.get_width() and 0 <= py < self.working_pixbuf.get_height():
-                self.emit("cursor-pixel", px, py)
-        return False
+        if self.scaled_image is not None and self.working_image is not None:
+            px, py = self._widget_to_image_coords(pos.x(), pos.y(), clamp=False)
+            if 0 <= px < self.working_image.width() and 0 <= py < self.working_image.height():
+                self.cursor_pixel.emit(px, py)
