@@ -15,13 +15,14 @@ import sys
 sys.dont_write_bytecode = True
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QMimeData, QRectF, QSize, Qt, QTimer
-from PySide6.QtGui import QAction, QIcon, QImage, QKeySequence, QPainter, QPixmap, QShortcut, QTextOption
+from PySide6.QtGui import QAction, QColor, QIcon, QImage, QKeySequence, QPainter, QPixmap, QShortcut, QTextOption
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
     QFileDialog,
     QFrame,
+    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
     QMainWindow,
@@ -29,8 +30,10 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSizePolicy,
+    QTabBar,
     QTabWidget,
     QTextEdit,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -49,65 +52,66 @@ from win11_integration import (
 
 DARK_NEON_QSS = """
 QMainWindow, QDialog, QWidget {
-    background-color: #0b0f19;
-    color: #ffffff;
+    background-color: #060911;
+    color: #f1f5f9;
     font-family: "Segoe UI Variable", "Segoe UI", sans-serif;
     font-size: 9.5pt;
 }
 
 #headerBar {
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #111827, stop:1 #0b0f19);
-    border-bottom: 1px solid rgba(0, 240, 255, 90);
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #151e32, stop:1 #0f1626);
+    border: 1px solid rgba(255, 255, 255, 20);
+    border-radius: 14px;
 }
 
 #headerTitle {
-    color: #ffffff;
+    color: #f8fafc;
     font-size: 11pt;
     font-weight: 700;
     background: transparent;
 }
 
 #headerSubtitle {
-    color: #38bdf8;
+    color: #7dd3fc;
     font-size: 8.5pt;
     background: transparent;
 }
 
 QPushButton {
-    background-color: #161f33;
-    color: #ffffff;
-    border: 1px solid rgba(56, 189, 248, 90);
-    border-radius: 5px;
-    padding: 4px 9px;
+    background-color: rgba(255, 255, 255, 11);
+    color: #e2e8f0;
+    border: 1px solid rgba(255, 255, 255, 16);
+    border-radius: 8px;
+    padding: 5px 10px;
 }
 
 QPushButton:hover {
-    background-color: #1e2d4a;
-    border-color: #00f0ff;
-    color: #00f0ff;
+    background-color: rgba(56, 189, 248, 30);
+    border-color: rgba(56, 189, 248, 120);
+    color: #ffffff;
 }
 
 QPushButton:checked, QPushButton:pressed {
     background-color: #0284c7;
-    border-color: #00f0ff;
+    border-color: rgba(56, 189, 248, 200);
     color: #ffffff;
 }
 
 QPushButton:disabled {
-    background-color: #0f1523;
-    color: #52627a;
-    border-color: rgba(56, 189, 248, 30);
+    background-color: rgba(255, 255, 255, 5);
+    color: #475569;
+    border-color: rgba(255, 255, 255, 8);
 }
 
 QPushButton[segment="left"] {
     border-top-right-radius: 0px;
     border-bottom-right-radius: 0px;
-    border-right: none;
+    border-right: 1px solid rgba(255, 255, 255, 12);
 }
 
 QPushButton[segment="mid"] {
     border-radius: 0px;
-    border-right: none;
+    border-right: 1px solid rgba(255, 255, 255, 12);
 }
 
 QPushButton[segment="right"] {
@@ -117,7 +121,7 @@ QPushButton[segment="right"] {
 
 QPushButton#applyCropBtn {
     background-color: #0369a1;
-    border-color: #00f0ff;
+    border-color: rgba(56, 189, 248, 180);
     color: #ffffff;
     font-weight: 600;
 }
@@ -127,41 +131,58 @@ QPushButton#applyCropBtn:hover {
 }
 
 QTabWidget::pane {
-    border: none;
+    border: 1px solid rgba(255, 255, 255, 16);
+    border-radius: 14px;
     background-color: #0a0e1a;
+    margin-top: 6px;
 }
 
 QTabBar {
-    background-color: #080b12;
+    background: transparent;
 }
 
 QTabBar::tab {
-    background-color: #0f1626;
-    color: #bae6fd;
-    padding: 6px 12px;
-    margin-right: 2px;
-    border: 1px solid transparent;
-    border-bottom: 2px solid transparent;
+    background-color: rgba(255, 255, 255, 7);
+    color: #94a3b8;
+    padding: 6px 6px 6px 14px;
+    margin: 0px 6px 0px 0px;
+    border: 1px solid rgba(255, 255, 255, 10);
+    border-radius: 9px;
+    min-height: 20px;
 }
 
 QTabBar::tab:hover {
-    background-color: #141e33;
-    color: #ffffff;
+    background-color: rgba(255, 255, 255, 15);
+    color: #e2e8f0;
+    border-color: rgba(255, 255, 255, 24);
 }
 
 QTabBar::tab:selected {
-    background-color: #17233b;
-    color: #ffffff;
-    border-bottom: 2px solid #00f0ff;
+    background-color: #162033;
+    color: #f8fafc;
+    border: 1px solid rgba(56, 189, 248, 95);
+    font-weight: 600;
+}
+
+QToolButton#tabCloseBtn {
+    background: transparent;
+    border: none;
+    border-radius: 6px;
+    padding: 0px;
+}
+
+QToolButton#tabCloseBtn:hover {
+    background-color: rgba(244, 63, 94, 55);
 }
 
 #infoSidebar {
-    background-color: #0d1322;
-    border-left: 1px solid rgba(56, 189, 248, 65);
+    background-color: #101727;
+    border: 1px solid rgba(255, 255, 255, 16);
+    border-radius: 14px;
 }
 
 #infoSidebarTitle {
-    color: #38bdf8;
+    color: #7dd3fc;
     font-weight: 700;
     letter-spacing: 0.8px;
     background: transparent;
@@ -176,23 +197,26 @@ QTabBar::tab:selected {
 }
 
 #videoControlBar {
-    background-color: #0d1322;
-    border-top: 1px solid rgba(56, 189, 248, 55);
+    background-color: rgba(16, 23, 39, 240);
+    border: 1px solid rgba(255, 255, 255, 18);
+    border-radius: 12px;
+    margin: 8px 10px 10px 10px;
 }
 
 #statusBar {
-    background-color: #090d16;
-    border-top: 1px solid rgba(56, 189, 248, 55);
+    background-color: #0e1422;
+    border: 1px solid rgba(255, 255, 255, 15);
+    border-radius: 11px;
 }
 
 #statusBar QLabel {
-    color: #e2e8f0;
+    color: #94a3b8;
     font-size: 8.5pt;
     background: transparent;
 }
 
 QFrame[role="vsep"] {
-    background-color: rgba(56, 189, 248, 65);
+    background-color: rgba(255, 255, 255, 22);
     max-width: 1px;
     min-width: 1px;
 }
@@ -242,19 +266,19 @@ QMenu::separator {
 }
 
 QScrollBar:vertical {
-    background: #080b12;
-    width: 10px;
-    margin: 0px;
+    background: transparent;
+    width: 8px;
+    margin: 6px 2px 6px 0px;
 }
 
 QScrollBar::handle:vertical {
-    background: #1e2d4a;
+    background: rgba(255, 255, 255, 28);
     min-height: 28px;
-    border-radius: 5px;
+    border-radius: 4px;
 }
 
 QScrollBar::handle:vertical:hover {
-    background: #0284c7;
+    background: rgba(56, 189, 248, 120);
 }
 
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
@@ -329,6 +353,51 @@ def _make_vsep() -> QFrame:
     sep.setProperty("role", "vsep")
     sep.setFixedHeight(14)
     return sep
+
+
+def _apply_floating_shadow(widget: QWidget, blur: int = 18, y_offset: int = 4, alpha: int = 110):
+    shadow = QGraphicsDropShadowEffect(widget)
+    shadow.setBlurRadius(blur)
+    shadow.setOffset(0, y_offset)
+    shadow.setColor(QColor(0, 0, 0, alpha))
+    widget.setGraphicsEffect(shadow)
+
+
+class FloatingTabBar(QTabBar):
+    """Sleek pill tab bar with an explicitly padded, unclipped close button."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setDrawBase(False)
+        self.setExpanding(False)
+        self.setElideMode(Qt.TextElideMode.ElideRight)
+
+    def tabInserted(self, index: int):
+        super().tabInserted(index)
+        close_btn = QToolButton(self)
+        close_btn.setObjectName("tabCloseBtn")
+        close_btn.setIcon(make_svg_icon("close", "#cbd5e1", 12))
+        close_btn.setIconSize(QSize(11, 11))
+        close_btn.setFixedSize(18, 18)
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.setToolTip("Close Tab (Ctrl+W)")
+        close_btn.clicked.connect(lambda _=False, b=close_btn: self._emit_close_for_button(b))
+
+        wrapper = QWidget(self)
+        wrapper.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        lay = QHBoxLayout(wrapper)
+        lay.setContentsMargins(4, 0, 8, 0)
+        lay.setSpacing(0)
+        lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(close_btn)
+        self.setTabButton(index, QTabBar.ButtonPosition.RightSide, wrapper)
+
+    def _emit_close_for_button(self, btn: QToolButton):
+        wrapper = btn.parentWidget()
+        for i in range(self.count()):
+            if self.tabButton(i, QTabBar.ButtonPosition.RightSide) is wrapper:
+                self.tabCloseRequested.emit(i)
+                return
 
 
 class ImagiPanelWindow(QMainWindow):
@@ -414,8 +483,8 @@ class ImagiPanelWindow(QMainWindow):
         self.setCentralWidget(central)
 
         outer = QVBoxLayout(central)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
+        outer.setContentsMargins(14, 10, 14, 12)
+        outer.setSpacing(10)
 
         outer.addWidget(self._build_header_bar())
         outer.addWidget(self._build_main_area(), 1)
@@ -424,10 +493,12 @@ class ImagiPanelWindow(QMainWindow):
     def _build_header_bar(self) -> QWidget:
         hb = QWidget()
         hb.setObjectName("headerBar")
-        hb.setFixedHeight(48)
+        hb.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        hb.setFixedHeight(52)
+        _apply_floating_shadow(hb, blur=20, y_offset=4, alpha=115)
         layout = QHBoxLayout(hb)
-        layout.setContentsMargins(10, 6, 10, 6)
-        layout.setSpacing(6)
+        layout.setContentsMargins(14, 7, 14, 7)
+        layout.setSpacing(8)
 
         # Left group: Open, Save As
         file_group = QHBoxLayout()
@@ -684,12 +755,13 @@ class ImagiPanelWindow(QMainWindow):
         container = QWidget()
         hbox = QHBoxLayout(container)
         hbox.setContentsMargins(0, 0, 0, 0)
-        hbox.setSpacing(0)
+        hbox.setSpacing(10)
 
         self.notebook_tabs = QTabWidget()
+        self.notebook_tabs.setTabBar(FloatingTabBar(self.notebook_tabs))
         self.notebook_tabs.setTabsClosable(True)
         self.notebook_tabs.setMovable(True)
-        self.notebook_tabs.setDocumentMode(True)
+        self.notebook_tabs.setDocumentMode(False)
         self.notebook_tabs.setUsesScrollButtons(True)
         self.notebook_tabs.currentChanged.connect(self._on_tab_switched)
         self.notebook_tabs.tabCloseRequested.connect(self._on_tab_close_requested)
@@ -698,6 +770,7 @@ class ImagiPanelWindow(QMainWindow):
         # Right Sidebar: Media Metadata & Properties
         self.info_sidebar = QWidget()
         self.info_sidebar.setObjectName("infoSidebar")
+        self.info_sidebar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.info_sidebar.setFixedWidth(275)
         side_layout = QVBoxLayout(self.info_sidebar)
         side_layout.setContentsMargins(14, 14, 14, 14)
@@ -723,9 +796,11 @@ class ImagiPanelWindow(QMainWindow):
     def _build_status_bar(self) -> QWidget:
         sb = QWidget()
         sb.setObjectName("statusBar")
-        sb.setFixedHeight(28)
+        sb.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        sb.setFixedHeight(32)
+        _apply_floating_shadow(sb, blur=14, y_offset=2, alpha=95)
         layout = QHBoxLayout(sb)
-        layout.setContentsMargins(12, 2, 12, 2)
+        layout.setContentsMargins(14, 2, 14, 2)
         layout.setSpacing(10)
 
         self.lbl_dimensions = QLabel("Ready")
@@ -1320,6 +1395,7 @@ def create_application(argv=None) -> QApplication:
             Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
         )
         app = QApplication(argv if argv is not None else sys.argv)
+    app.setStyle("Fusion")
     app.setApplicationName("ImagiPanel")
     app.setApplicationDisplayName("ImagiPanel")
     app.setOrganizationName("KyleDean")
