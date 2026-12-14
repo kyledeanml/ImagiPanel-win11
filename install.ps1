@@ -154,6 +154,96 @@ Set-Content -Path $CmdShim -Value $ShimContent -Encoding ASCII
 Add-UserPathEntry $BinDir
 Write-Host "[+] Installed CLI launcher: $CmdShim"
 
+function Set-ShortcutAppUserModelId([string]$LnkPath, [string]$AppId) {
+    if (-not (Test-Path $LnkPath)) { return }
+    try {
+        if (-not ("Win32Shell.ShortcutAppId" -as [type])) {
+            Add-Type -Namespace Win32Shell -Name ShortcutAppId -MemberDefinition @"
+[System.Runtime.InteropServices.ComImport]
+[System.Runtime.InteropServices.Guid("00021401-0000-0000-C000-000000000046")]
+public class ShellLink {}
+
+[System.Runtime.InteropServices.ComImport]
+[System.Runtime.InteropServices.InterfaceType(System.Runtime.InteropServices.ComInterfaceType.InterfaceIsIUnknown)]
+[System.Runtime.InteropServices.Guid("000214F9-0000-0000-C000-000000000046")]
+public interface IShellLinkW {
+    void GetPath([System.Runtime.InteropServices.Out, System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] System.Text.StringBuilder pszFile, int cchMaxPath, System.IntPtr pfd, int fFlags);
+    void GetIDList(out System.IntPtr ppidl);
+    void SetIDList(System.IntPtr pidl);
+    void GetDescription([System.Runtime.InteropServices.Out, System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] System.Text.StringBuilder pszName, int cchMaxName);
+    void SetDescription([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string pszName);
+    void GetWorkingDirectory([System.Runtime.InteropServices.Out, System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] System.Text.StringBuilder pszDir, int cchMaxPath);
+    void SetWorkingDirectory([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string pszDir);
+    void GetArguments([System.Runtime.InteropServices.Out, System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] System.Text.StringBuilder pszArgs, int cchMaxPath);
+    void SetArguments([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string pszArgs);
+    void GetHotkey(out short pwHotkey);
+    void SetHotkey(short wHotkey);
+    void GetShowCmd(out int piShowCmd);
+    void SetShowCmd(int iShowCmd);
+    void GetIconLocation([System.Runtime.InteropServices.Out, System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] System.Text.StringBuilder pszIconPath, int cchIconPath, out int piIcon);
+    void SetIconLocation([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string pszIconPath, int iIcon);
+    void SetRelativePath([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string pszPathRel, int dwReserved);
+    void Resolve(System.IntPtr hwnd, int fFlags);
+    void SetPath([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string pszFile);
+}
+
+[System.Runtime.InteropServices.ComImport]
+[System.Runtime.InteropServices.InterfaceType(System.Runtime.InteropServices.ComInterfaceType.InterfaceIsIUnknown)]
+[System.Runtime.InteropServices.Guid("0000010b-0000-0000-C000-000000000046")]
+public interface IPersistFile {
+    void GetClassID(out System.Guid pClassID);
+    void IsDirty();
+    void Load([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string pszFileName, uint dwMode);
+    void Save([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string pszFileName, [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)] bool fRemember);
+    void SaveCompleted([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string pszFileName);
+    void GetCurFile([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] out string ppszFileName);
+}
+
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, Pack = 4)]
+public struct PROPERTYKEY {
+    public System.Guid fmtid;
+    public uint pid;
+}
+
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Explicit)]
+public struct PROPVARIANT {
+    [System.Runtime.InteropServices.FieldOffset(0)] public ushort vt;
+    [System.Runtime.InteropServices.FieldOffset(8)] public System.IntPtr pwszVal;
+}
+
+[System.Runtime.InteropServices.ComImport]
+[System.Runtime.InteropServices.InterfaceType(System.Runtime.InteropServices.ComInterfaceType.InterfaceIsIUnknown)]
+[System.Runtime.InteropServices.Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99")]
+public interface IPropertyStore {
+    void GetCount(out uint cProps);
+    void GetAt(uint iProp, out PROPERTYKEY pkey);
+    void GetValue(ref PROPERTYKEY key, out PROPVARIANT pv);
+    void SetValue(ref PROPERTYKEY key, ref PROPVARIANT pv);
+    void Commit();
+}
+
+public static void SetAppId(string lnkPath, string appId) {
+    var link = (IShellLinkW)new ShellLink();
+    ((IPersistFile)link).Load(lnkPath, 2); // STGM_READWRITE
+    var store = (IPropertyStore)link;
+    var key = new PROPERTYKEY { fmtid = new System.Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), pid = 5 };
+    var pv = new PROPVARIANT { vt = 31, pwszVal = System.Runtime.InteropServices.Marshal.StringToCoTaskMemUni(appId) }; // VT_LPWSTR
+    try {
+        store.SetValue(ref key, ref pv);
+        store.Commit();
+        ((IPersistFile)link).Save(lnkPath, true);
+    } finally {
+        System.Runtime.InteropServices.Marshal.FreeCoTaskMem(pv.pwszVal);
+    }
+}
+"@
+        }
+        [Win32Shell.ShortcutAppId]::SetAppId($LnkPath, $AppId)
+    } catch {
+        Write-Warning "Could not set AppUserModelID on $LnkPath : $_"
+    }
+}
+
 # 4. Create Start Menu (and optional Desktop) shortcuts
 $WshShell = New-Object -ComObject WScript.Shell
 $Shortcut = $WshShell.CreateShortcut($StartMenu)
@@ -163,6 +253,7 @@ $Shortcut.WorkingDirectory = $ScriptDir
 $Shortcut.IconLocation = "$IcoPath,0"
 $Shortcut.Description = "ImagiPanel - Retina Image, Vector, & Video Viewer"
 $Shortcut.Save()
+Set-ShortcutAppUserModelId $StartMenu "KyleDean.ImagiPanel.Win11"
 Write-Host "[+] Installed Start Menu shortcut: $StartMenu"
 
 if ($CreateDesktopShortcut -and $DesktopLk) {
@@ -173,6 +264,7 @@ if ($CreateDesktopShortcut -and $DesktopLk) {
     $Desk.IconLocation = "$IcoPath,0"
     $Desk.Description = "ImagiPanel - Retina Image, Vector, & Video Viewer"
     $Desk.Save()
+    Set-ShortcutAppUserModelId $DesktopLk "KyleDean.ImagiPanel.Win11"
     Write-Host "[+] Installed Desktop shortcut: $DesktopLk"
 }
 

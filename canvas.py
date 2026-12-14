@@ -138,19 +138,6 @@ class _ImageSurfaceWidget(QWidget):
         # Deep dark slate background (#0a0e1a)
         painter.fillRect(event.rect(), QColor(10, 14, 26))
 
-        # Translucent ImagiPanel yoga-pad watermark
-        wm = self._canvas._get_watermark_pixmap()
-        if wm is not None and not wm.isNull() and w >= 120 and h >= 120:
-            wm_w = wm.width() / wm.devicePixelRatio()
-            wm_h = wm.height() / wm.devicePixelRatio()
-            has_img = self._canvas.scaled_image is not None
-            wx = max(20.0, (w - wm_w) * 0.55) if has_img else (w - wm_w) / 2.0
-            wy = max(20.0, (h - wm_h) * 0.58) if has_img else (h - wm_h) / 2.0
-            painter.save()
-            painter.setOpacity(0.28 if has_img else 0.45)
-            painter.drawPixmap(int(round(wx)), int(round(wy)), wm)
-            painter.restore()
-
         if self._canvas.scaled_image is None:
             painter.end()
             return
